@@ -2,6 +2,12 @@
 
 Este arquivo registra apenas mudancas com impacto consumivel por clientes da API.
 
+## 2026-11-27 - Fila de controle no monitoramento de materializacao
+
+- `GET /analise/materializacoes/monitoramento` passa a expor `fila.materialization_control_queue_depth`, com a profundidade da fila exclusiva de orquestracao e varreduras periodicas.
+- `fila.materialization_queue_depth` permanece como a profundidade da fila de chunks e materializacoes individuais.
+- Os dois campos podem ser `null` quando a consulta ao broker Redis nao estiver disponivel; eles nao substituem os estados persistidos de campanhas, itens e chunks.
+
 ## 2026-11-24 - LPA declarado e VPA agregado
 
 - O catálogo, as séries, as comparações e o fundamentalista, incluindo o resumo anual, incluem `lpa_basico_<classe>`, `lpa_diluido_<classe>` e `vpa`, com unidade `BRL/ação`.

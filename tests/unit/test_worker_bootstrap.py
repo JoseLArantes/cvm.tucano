@@ -203,6 +203,7 @@ def test_construir_beat_schedule_inclui_fontes_configuradas(monkeypatch: pytest.
 
 def test_celery_routes_isolam_ingestao_e_materializacao() -> None:
     routes = celery_app.conf.task_routes
+    settings = get_settings()
     assert routes["app.worker.tasks.sincronizar_dfp_task"]["queue"] == "ingestion"
     assert routes["app.worker.tasks.disparar_dependentes_task"]["queue"] == "ingestion_control"
     assert routes["app.worker.tasks.finalizar_sincronizacao_zip_task"]["queue"] == "ingestion_control"
@@ -210,8 +211,26 @@ def test_celery_routes_isolam_ingestao_e_materializacao() -> None:
     assert routes["app.updates.tasks.run_daily_scanner_task"]["queue"] == "ingestion_control"
     assert routes["app.updates.tasks.run_deep_analysis_task"]["queue"] == "ingestion_control"
     assert routes["app.updates.tasks.cleanup_temp_files_task"]["queue"] == "ingestion_control"
-    assert routes["app.worker.tasks.materializar_analise_campanha_task"]["queue"] == "analise_materializacao"
-    assert routes["app.worker.tasks.materializar_analise_chunk_task"]["queue"] == "analise_materializacao"
+    assert routes["app.worker.tasks.materializar_analise_campanha_task"]["queue"] == settings.analise_materializacao_control_queue_name
+    assert routes["app.worker.tasks.despachar_materializacao_pendente_task"]["queue"] == settings.analise_materializacao_control_queue_name
+    assert routes["app.worker.tasks.reconciliar_materializacao_stale_task"]["queue"] == settings.analise_materializacao_control_queue_name
+    assert routes["app.worker.tasks.recuperar_materializacao_pendente_task"]["queue"] == settings.analise_materializacao_control_queue_name
+    assert routes["app.worker.tasks.reconciliar_materializacoes_terminais_task"]["queue"] == settings.analise_materializacao_control_queue_name
+    assert routes["app.worker.tasks.materializar_analise_chunk_task"]["queue"] == settings.analise_materializacao_queue_name
+
+
+def test_beat_expira_varreduras_de_controle_apos_o_intervalo() -> None:
+    settings = get_settings()
+    schedule = construir_beat_schedule()
+    assert schedule["analise-materializacao-stale-recovery"]["options"] == {
+        "expires": settings.analise_materializacao_recovery_sweep_seconds,
+    }
+    assert schedule["analise-materializacao-terminal-reconciliation"]["options"] == {
+        "expires": settings.analise_materializacao_recovery_sweep_seconds,
+    }
+    assert schedule["analise-materializacao-pending-recovery"]["options"] == {
+        "expires": settings.analise_materializacao_pending_recovery_sweep_seconds,
+    }
 
 
 def test_construir_beat_schedule_updates_modo(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -615,14 +615,14 @@ def _inspect_materialization_tasks() -> tuple[
     return active_payload, reserved_payload, scheduled_payload, task_ids, True
 
 
-def _queue_depth() -> int | None:
+def _queue_depth(queue_name: str | None = None) -> int | None:
     try:
         with celery_app.connection_or_acquire() as conn:
             channel = conn.default_channel
             client = getattr(channel, "client", None)
             if client is None or not hasattr(client, "llen"):
                 return None
-            return int(client.llen(_settings.analise_materializacao_queue_name))
+            return int(client.llen(queue_name or _settings.analise_materializacao_queue_name))
     except Exception:
         return None
 
@@ -889,7 +889,9 @@ def listar_metricas_analiticas() -> AnaliseMetricasCatalogoResposta:
     summary="Monitorar Materializacoes Analiticas",
     description=(
         "Retorna snapshot operacional das execuções, campanhas, itens e filas Celery da materialização analítica, "
-        "incluindo contagem de tasks orquestradoras, tasks de chunk, profundidade de fila dedicada e previews "
+        "incluindo contagem de tasks orquestradoras, tasks de chunk, profundidade da fila de chunks "
+        "(`materialization_queue_depth`) e da fila de controle "
+        "(`materialization_control_queue_depth`), além de previews "
         "dos itens pendentes/em andamento. Campanhas e execuções só processam companhias com "
         "`situacao_registro=ATIVO`; itens antigos que deixaram de atender à regra são marcados como skipped. "
         "O snapshot também expõe sinais específicos de self-healing, como campanhas pendentes "
@@ -1137,6 +1139,7 @@ def monitorar_materializacoes_analiticas(db: DbSession) -> AnaliseMaterializacao
             materialization_orchestrator_active_tasks=_materializacao_task_count(active, task_names={_MATERIALIZACAO_CAMPANHA_TASK_NAME}),
             materialization_chunk_active_tasks=_materializacao_task_count(active, task_names={_MATERIALIZACAO_CHUNK_TASK_NAME}),
             materialization_queue_depth=_queue_depth(),
+            materialization_control_queue_depth=_queue_depth(_settings.analise_materializacao_control_queue_name),
         ),
         gate=gate_snapshot,
         running_executions=len(running),
@@ -1251,9 +1254,9 @@ def recuperar_materializacao_stale_analitica(
     _: Annotated[None, Depends(exigir_admin_api)],
 ) -> AnaliseMaterializacaoRecuperacaoResposta:
     resultado = recuperar_chunks_materializacao_stale(db)
-    from app.worker.tasks import materializar_analise_campanha_task
+    from app.worker.tasks import _enfileirar_campanha_materializacao
     for c_id in resultado.affected_campaigns:
-        materializar_analise_campanha_task.delay(c_id)
+        _enfileirar_campanha_materializacao(c_id)
     return AnaliseMaterializacaoRecuperacaoResposta(
         recovered_chunks=resultado.recovered_chunks,
         recovered_items=resultado.recovered_items,
@@ -1280,9 +1283,9 @@ def recuperar_materializacao_campanha_analitica(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="campanha_id invalido.") from exc
     resultado = recuperar_chunks_materializacao_stale(db, campanha_id=campanha_uuid)
-    from app.worker.tasks import materializar_analise_campanha_task
+    from app.worker.tasks import _enfileirar_campanha_materializacao
     for c_id in resultado.affected_campaigns:
-        materializar_analise_campanha_task.delay(c_id)
+        _enfileirar_campanha_materializacao(c_id)
     return AnaliseMaterializacaoRecuperacaoResposta(
         recovered_chunks=resultado.recovered_chunks,
         recovered_items=resultado.recovered_items,
@@ -1315,9 +1318,9 @@ def reativar_materializacao_campanha_analitica(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="campanha_id invalido.") from exc
     resultado = reativar_materializacao_campanha(db, campanha_uuid)
-    from app.worker.tasks import materializar_analise_campanha_task
+    from app.worker.tasks import _enfileirar_campanha_materializacao
     for c_id in resultado.requeued_campaigns:
-        materializar_analise_campanha_task.delay(c_id)
+        _enfileirar_campanha_materializacao(c_id)
     return AnaliseMaterializacaoReativacaoResposta(
         status=cast(Any, resultado.status),
         reason_code=cast(Any, resultado.reason_code),
@@ -1348,9 +1351,9 @@ def trigger_recuperacao_materializacao_analitica(
     _: Annotated[None, Depends(exigir_operador_materializacao_api)],
 ) -> AnaliseMaterializacaoReativacaoSweepResposta:
     resultado = recuperar_materializacao_pendente(db)
-    from app.worker.tasks import materializar_analise_campanha_task
+    from app.worker.tasks import _enfileirar_campanha_materializacao
     for campanha_id in resultado.requeued_campaigns:
-        materializar_analise_campanha_task.delay(campanha_id)
+        _enfileirar_campanha_materializacao(campanha_id)
     return AnaliseMaterializacaoReativacaoSweepResposta(
         status=cast(Any, resultado.status),
         reason_code=cast(Any, resultado.reason_code),
@@ -1771,10 +1774,9 @@ def criar_repair_materializacao_companhia_analitica(
     companhia = _obter_companhia_por_codigo_cvm_or_404(db, codigo_cvm)
     resultado = criar_repair_materializacao_companhia(db, companhia, payload)
     if resultado.campanha_id is not None and resultado.gate_status == "green":
-        from app.worker.tasks import materializar_analise_campanha_task
+        from app.worker.tasks import _enfileirar_campanha_materializacao
 
-        materializar_analise_campanha_task.delay(resultado.campanha_id)
-        resultado.dispatcher_enqueued = True
+        resultado.dispatcher_enqueued = _enfileirar_campanha_materializacao(resultado.campanha_id)
     return resultado
 
 
@@ -2317,6 +2319,8 @@ def obter_analise_fundamentalista(
 
     as_of_date = date.fromisoformat(as_of) if as_of else None
     generation = obter_fundamentalista_generation(db, companhia, scope=escopo)
+    # Libera a conexão e fecha a transação de leitura antes de acessar/aguardar o Redis.
+    db.rollback()
     cache_key = build_cache_key(
         "fundamentalista",
         codigo_cvm,

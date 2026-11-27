@@ -7,6 +7,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from app.api.routers import analise as analise_router
+from app.core.config import get_settings
 from app.models.analise import (
     AnaliseContextoRevision,
     AnaliseFatoRevision,
@@ -1501,6 +1503,12 @@ def test_analise_materializacoes_monitoramento_reports_worker_snapshot(
             return {"worker-b": [{"request": {"name": "app.worker.tasks.materializar_analise_companhia_task"}}]}
 
     monkeypatch.setattr(celery_app.control, "inspect", lambda timeout=1.0: FakeInspect())
+    settings = get_settings()
+    monkeypatch.setattr(
+        analise_router,
+        "_queue_depth",
+        lambda queue_name=None: 3 if queue_name == settings.analise_materializacao_control_queue_name else 10,
+    )
 
     resp = client.get("/analise/materializacoes/monitoramento")
     assert resp.status_code == 200
@@ -1511,6 +1519,8 @@ def test_analise_materializacoes_monitoramento_reports_worker_snapshot(
     assert payload["fila"]["materialization_scheduled_tasks"] == 1
     assert payload["fila"]["materialization_orchestrator_active_tasks"] == 1
     assert payload["fila"]["materialization_chunk_active_tasks"] == 1
+    assert payload["fila"]["materialization_queue_depth"] == 10
+    assert payload["fila"]["materialization_control_queue_depth"] == 3
     assert payload["running_executions"] == 2
     assert payload["running_full_executions"] == 1
     assert payload["running_incremental_executions"] == 1
@@ -1571,6 +1581,7 @@ def test_analise_materializacoes_monitoramento_conta_apenas_stale_acionavel(
         item_count=1,
         updated_at=datetime.now(UTC) - timedelta(minutes=10),
     )
+    stale_chunk.created_at = datetime.now(UTC) - timedelta(minutes=10)
     db_session.add(stale_chunk)
     db_session.flush()
     db_session.add(
@@ -1683,6 +1694,7 @@ def test_analise_materializacoes_recuperar_stale_endpoints(client: TestClient, d
         item_count=1,
         updated_at=datetime.now(UTC) - timedelta(minutes=10),
     )
+    stale_chunk.created_at = datetime.now(UTC) - timedelta(minutes=10)
     db_session.add(stale_chunk)
     db_session.flush()
     db_session.add(
@@ -1713,6 +1725,7 @@ def test_analise_materializacoes_recuperar_stale_endpoints(client: TestClient, d
         item_count=1,
         updated_at=datetime.now(UTC) - timedelta(minutes=10),
     )
+    stale_chunk_2.created_at = datetime.now(UTC) - timedelta(minutes=10)
     db_session.add(stale_chunk_2)
     db_session.flush()
     db_session.add(
@@ -2338,6 +2351,9 @@ def test_analise_openapi_exposes_only_versionless_paths(client: TestClient) -> N
     assert "latest_execution" in companhia_status_schema
     assert "active_item" in companhia_status_schema
     monitor_schema = components["AnaliseMaterializacaoMonitoramentoResposta"]["properties"]
+    fila_schema = components["AnaliseMaterializacaoFilaSnapshot"]["properties"]
+    assert "materialization_queue_depth" in fila_schema
+    assert "materialization_control_queue_depth" in fila_schema
     assert "gate" in monitor_schema
     assert "running_full_executions" in monitor_schema
     assert "running_incremental_executions" in monitor_schema

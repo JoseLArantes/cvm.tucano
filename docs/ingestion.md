@@ -50,7 +50,7 @@ O chart Helm expoe `worker.replicaCount` e `worker.concurrency`. O total aproxim
 
 O worker pesado consome apenas `ingestion`; um deployment separado de controle consome `ingestion_control` e `celery`. O controle deve permanecer com uma replica para serializar a admissao global. O worker usa `worker_prefetch_multiplier=1` e `-Ofair`, portanto cada slot reserva uma task por vez. Em clusters pequenos, mantenha replicas, concorrencia e janelas baixos. Em clusters maiores, aumente o limite global e a capacidade do worker de forma coordenada, mantendo o controle em uma replica, e revise os pools de conexao do PostgreSQL, pois cada processo Celery cria seu proprio pool.
 
-Ingestao e materializacao usam workers e filas separados. Materializacao permanece na fila `analise_materializacao` e tem seus proprios parametros `materializationWorker.replicaCount` e `materializationWorker.concurrency`. O gate impede que novos chunks de materializacao comecem durante ingestao ativa ou pausa manual.
+Ingestao e materializacao usam workers e filas separados. Chunks e materializacoes individuais permanecem em `analise_materializacao`; orquestracao de campanhas e varreduras de recuperacao/reconciliacao usam `analise_materializacao_control`, consumida por um worker dedicado com uma replica e concorrencia 1. A janela global de chunks e derivada de `materializationWorker.replicaCount x materializationWorker.concurrency`; `materializationWorker.maxActiveChunks` opcional limita esse total, e o limite por campanha e aplicado dentro da janela. O gate impede que novos chunks comecem durante ingestao ativa ou pausa manual.
 
 ### Visao da Arquitetura
 

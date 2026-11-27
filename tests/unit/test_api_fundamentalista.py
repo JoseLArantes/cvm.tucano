@@ -1310,9 +1310,14 @@ def test_fundamentalista_redis_cache_e_etag_304(
     cia = _seed_analise_v2(db_session)
     headers = _ops_headers(client)
     values: dict[str, str] = {}
+    cache_transaction_states: list[bool] = []
+
+    def _read_cache(key: str) -> str | None:
+        cache_transaction_states.append(db_session.in_transaction())
+        return values.get(key)
 
     monkeypatch.setattr(analise_router._settings, "analise_fundamentalista_cache_enabled", True)
-    monkeypatch.setattr(delivery_cache, "get", lambda key: values.get(key))
+    monkeypatch.setattr(delivery_cache, "get", _read_cache)
     monkeypatch.setattr(
         delivery_cache,
         "set",
@@ -1337,3 +1342,5 @@ def test_fundamentalista_redis_cache_e_etag_304(
     assert second.status_code == 304
     assert second.content == b""
     assert second.headers["x-analise-source"] == "redis_cache"
+    assert cache_transaction_states
+    assert all(state is False for state in cache_transaction_states)

@@ -25,10 +25,16 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     database_url: str = Field(default="postgresql+psycopg://cvm:cvm@localhost:5432/cvm", alias="DATABASE_URL")
-    database_pool_size: int = Field(default=5, ge=1, alias="DB_POOL_SIZE")
-    database_max_overflow: int = Field(default=3, ge=0, alias="DB_MAX_OVERFLOW")
+    database_pool_size: int = Field(default=2, ge=1, alias="DB_POOL_SIZE")
+    database_max_overflow: int = Field(default=1, ge=0, alias="DB_MAX_OVERFLOW")
     database_pool_timeout_seconds: float = Field(default=10.0, gt=0, alias="DB_POOL_TIMEOUT_SECONDS")
     database_pool_recycle_seconds: int = Field(default=1800, ge=0, alias="DB_POOL_RECYCLE_SECONDS")
+    database_use_pgbouncer: bool = Field(default=False, alias="DB_USE_PGBOUNCER")
+    database_pgbouncer_host: str = Field(default="tucano-cvm-pgbouncer", alias="DB_PGBOUNCER_HOST")
+    database_pgbouncer_port: int = Field(default=6432, ge=1, le=65535, alias="DB_PGBOUNCER_PORT")
+    database_pgbouncer_name: str = Field(default="cvm_api", alias="DB_PGBOUNCER_DATABASE_NAME")
+    database_sslmode: str = Field(default="", alias="DB_SSLMODE")
+    database_sslrootcert: str = Field(default="", alias="DB_SSLROOTCERT")
     redis_url: str = Field(default="redis://localhost:6389/0", alias="REDIS_URL")
     cvm_base_url: str = Field(default="https://dados.cvm.gov.br/dados", alias="CVM_BASE_URL")
     api_token: str = Field(
@@ -89,14 +95,38 @@ class Settings(BaseSettings):
         ge=1,
         alias="ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS_PER_CAMPAIGN",
     )
+    analise_materializacao_max_active_chunks: int = Field(
+        default=0,
+        ge=0,
+        alias="ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS",
+    )
+    analise_materializacao_worker_replicas: int = Field(
+        default=1,
+        ge=1,
+        alias="ANALISE_MATERIALIZACAO_WORKER_REPLICAS",
+    )
+    analise_materializacao_worker_concurrency: int = Field(
+        default=2,
+        ge=1,
+        alias="ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY",
+    )
     analise_materializacao_queue_name: str = Field(
         default="analise_materializacao",
         alias="ANALISE_MATERIALIZACAO_QUEUE_NAME",
     )
+    analise_materializacao_control_queue_name: str = Field(
+        default="analise_materializacao_control",
+        alias="ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME",
+    )
     analise_materializacao_dedup_window_seconds: int = Field(
-        default=0,
-        ge=0,
+        default=300,
+        ge=1,
         alias="ANALISE_MATERIALIZACAO_DEDUP_WINDOW_SECONDS",
+    )
+    analise_materializacao_queued_chunk_timeout_seconds: int = Field(
+        default=600,
+        ge=1,
+        alias="ANALISE_MATERIALIZACAO_QUEUED_CHUNK_TIMEOUT_SECONDS",
     )
     analise_materializacao_gate_enabled: bool = Field(
         default=True,

@@ -10,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 os.environ["DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
 os.environ["TUCANO_CVM_TOKEN"] = "token-teste"
 
+from app.core.cache import cache
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -36,6 +37,12 @@ def db_session() -> Generator[Session, None, None]:
     finally:
         session.close()
         Base.metadata.drop_all(bind=engine)
+
+
+@pytest.fixture(autouse=True)
+def disable_external_redis_lock_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cache, "acquire_lock", lambda _key, _ttl: None)
+    monkeypatch.setattr(cache, "release_lock", lambda _key, _token: None)
 
 
 @pytest.fixture()

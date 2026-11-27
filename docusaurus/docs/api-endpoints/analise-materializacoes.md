@@ -233,7 +233,12 @@ Rejeições comuns:
 
 ## `GET /analise/materializacoes/monitoramento`
 
-Retorna um snapshot operacional das filas e campanhas de materializacao.
+Retorna um snapshot operacional das filas e campanhas de materializacao. O campo
+`fila.materialization_queue_depth` observa a fila de chunks e materializacoes
+individuais; `fila.materialization_control_queue_depth` observa a fila de
+orquestracao de campanhas e varreduras de controle. Ambos podem ser `null` se o
+broker Redis nao responder. Os estados persistidos no PostgreSQL continuam sendo
+a fonte autoritativa do progresso.
 
 Esse endpoint é uma fonte genérica para consoles administrativos, CLIs, automações e serviços externos.
 
@@ -297,7 +302,12 @@ Semantica importante:
 ## `GET /analise/materializacoes/controle`
 
 Retorna o estado consolidado do gate de materializacao e do modo manual persistido.
-As filas continuam isoladas: ingestao usa `ingestion` e `ingestion_control`; materializacao usa `analise_materializacao`.
+As filas continuam isoladas: ingestao usa `ingestion` e `ingestion_control`;
+chunks e materializacoes individuais usam `analise_materializacao`; orquestracao
+de campanhas e as varreduras de recuperacao/reconciliacao usam
+`analise_materializacao_control`, consumida por um worker dedicado com
+concorrencia 1. As tres mensagens periodicas de controle expiram apos o proprio
+intervalo para nao acumular leituras antigas da fila.
 
 Status de ingestao que fecham o gate automatico:
 

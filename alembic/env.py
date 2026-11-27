@@ -31,10 +31,16 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    connect_args: dict[str, str] = {}
+    if settings.database_sslmode:
+        connect_args["sslmode"] = settings.database_sslmode
+        if settings.database_sslrootcert:
+            connect_args["sslrootcert"] = settings.database_sslrootcert
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     with connectable.connect() as connection:

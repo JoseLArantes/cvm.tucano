@@ -1,7 +1,7 @@
 from datetime import timedelta
 from typing import Any
 
-from celery import Celery
+from celery import Celery, signals
 from celery.schedules import crontab
 from kombu import Exchange, Queue  # type: ignore[attr-defined]
 
@@ -27,6 +27,7 @@ queue_names = (
     settings.ingestion_queue_name,
     settings.ingestion_control_queue_name,
     settings.analise_materializacao_queue_name,
+    settings.analise_materializacao_control_queue_name,
     settings.radar_cvm_queue_name,
 )
 celery_app.conf.task_queues = tuple(
@@ -61,12 +62,12 @@ celery_app.conf.task_routes = {
     "app.updates.tasks.run_deep_analysis_task": {"queue": settings.ingestion_control_queue_name},
     "app.updates.tasks.cleanup_temp_files_task": {"queue": settings.ingestion_control_queue_name},
     "app.worker.tasks.materializar_analise_companhia_task": {"queue": settings.analise_materializacao_queue_name},
-    "app.worker.tasks.materializar_analise_campanha_task": {"queue": settings.analise_materializacao_queue_name},
+    "app.worker.tasks.materializar_analise_campanha_task": {"queue": settings.analise_materializacao_control_queue_name},
     "app.worker.tasks.materializar_analise_chunk_task": {"queue": settings.analise_materializacao_queue_name},
-    "app.worker.tasks.despachar_materializacao_pendente_task": {"queue": settings.analise_materializacao_queue_name},
-    "app.worker.tasks.reconciliar_materializacao_stale_task": {"queue": settings.analise_materializacao_queue_name},
-    "app.worker.tasks.recuperar_materializacao_pendente_task": {"queue": settings.analise_materializacao_queue_name},
-    "app.worker.tasks.reconciliar_materializacoes_terminais_task": {"queue": settings.analise_materializacao_queue_name},
+    "app.worker.tasks.despachar_materializacao_pendente_task": {"queue": settings.analise_materializacao_control_queue_name},
+    "app.worker.tasks.reconciliar_materializacao_stale_task": {"queue": settings.analise_materializacao_control_queue_name},
+    "app.worker.tasks.recuperar_materializacao_pendente_task": {"queue": settings.analise_materializacao_control_queue_name},
+    "app.worker.tasks.reconciliar_materializacoes_terminais_task": {"queue": settings.analise_materializacao_control_queue_name},
     "app.radar.tasks.run_radar_collection_task": {"queue": settings.radar_cvm_queue_name},
 }
 
@@ -84,16 +85,19 @@ def construir_beat_schedule() -> dict[str, dict[str, Any]]:
         "analise-materializacao-stale-recovery": {
             "task": "app.worker.tasks.reconciliar_materializacao_stale_task",
             "schedule": timedelta(seconds=settings.analise_materializacao_recovery_sweep_seconds),
+            "options": {"expires": settings.analise_materializacao_recovery_sweep_seconds},
         },
         "analise-materializacao-terminal-reconciliation": {
             "task": "app.worker.tasks.reconciliar_materializacoes_terminais_task",
             "schedule": timedelta(seconds=settings.analise_materializacao_recovery_sweep_seconds),
+            "options": {"expires": settings.analise_materializacao_recovery_sweep_seconds},
         },
     }
     if settings.analise_materializacao_pending_recovery_enabled:
         beat_schedule["analise-materializacao-pending-recovery"] = {
             "task": "app.worker.tasks.recuperar_materializacao_pendente_task",
             "schedule": timedelta(seconds=settings.analise_materializacao_pending_recovery_sweep_seconds),
+            "options": {"expires": settings.analise_materializacao_pending_recovery_sweep_seconds},
         }
 
     if settings.radar_cvm_enabled:
@@ -150,3 +154,10 @@ def construir_beat_schedule() -> dict[str, dict[str, Any]]:
 
 celery_app.conf.beat_schedule = construir_beat_schedule()
 celery_app.autodiscover_tasks(["app.worker", "app.updates", "app.radar"])
+
+
+@signals.worker_process_init.connect  # type: ignore[untyped-decorator]
+def recriar_pool_banco_apos_fork(**_: Any) -> None:
+    from app.db.session import engine
+
+    engine.dispose(close=False)

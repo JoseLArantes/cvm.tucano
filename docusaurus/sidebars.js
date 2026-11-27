@@ -100,6 +100,7 @@ const sidebars = {
       type: 'category',
       label: 'Referência',
       items: [
+        'reference/postgres-pgbouncer',
         'reference/mcp',
         'reference/radar-informativo',
         'reference/troubleshooting',

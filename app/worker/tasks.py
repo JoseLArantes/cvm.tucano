@@ -9,6 +9,7 @@ import sqlalchemy.exc
 from botocore.exceptions import ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError
 from sqlalchemy import select
 
+from app.core.cache import cache
 from app.core.config import get_settings
 from app.db.session import SessionLocal
 from app.services.ingestion.cadastro import sincronizar_cadastro_companhias
@@ -449,16 +450,33 @@ def _enfileiramento_materializacao_bloqueado() -> tuple[bool, str, int]:
     return status == "red", reason_code, blocking_ingestions
 
 
-def _reagendar_campanha_materializacao(campanha_id: str, *, countdown: int | None = None) -> bool:
-    blocked, _reason_code, _blocking_ingestions = _enfileiramento_materializacao_bloqueado()
-    if blocked:
+def _chave_lock_orquestracao_campanha(campanha_id: str) -> str:
+    return f"analise:materializacao:orquestracao:{campanha_id}"
+
+
+def _publicar_orquestracao_campanha(campanha_id: str, *, countdown: int | None = None) -> bool:
+    lock_key = _chave_lock_orquestracao_campanha(campanha_id)
+    lock_token = cache.acquire_lock(lock_key, _settings.analise_materializacao_dedup_window_seconds)
+    if lock_token == "":
         return False
-    materializar_analise_campanha_task.apply_async(
-        args=(campanha_id,),
-        countdown=_settings.analise_materializacao_gate_poll_seconds if countdown is None else countdown,
-        queue=_settings.analise_materializacao_queue_name,
-    )
+    try:
+        materializar_analise_campanha_task.apply_async(
+            args=(campanha_id, lock_token),
+            countdown=0 if countdown is None else countdown,
+            queue=_settings.analise_materializacao_control_queue_name,
+            expires=_settings.analise_materializacao_dedup_window_seconds,
+        )
+    except Exception:
+        if lock_token:
+            cache.release_lock(lock_key, lock_token)
+        _logger.exception("Falha ao publicar orquestracao da campanha", extra={"campanha_id": campanha_id})
+        raise
     return True
+
+
+def _reagendar_campanha_materializacao(campanha_id: str, *, countdown: int | None = None) -> bool:
+    effective_countdown = _settings.analise_materializacao_gate_poll_seconds if countdown is None else countdown
+    return _publicar_orquestracao_campanha(campanha_id, countdown=effective_countdown)
 
 
 def _disparar_dispatcher_materializacao(*, countdown: int | None = None) -> bool:
@@ -467,21 +485,14 @@ def _disparar_dispatcher_materializacao(*, countdown: int | None = None) -> bool
         return False
     despachar_materializacao_pendente_task.apply_async(
         countdown=0 if countdown is None else countdown,
-        queue=_settings.analise_materializacao_queue_name,
+        queue=_settings.analise_materializacao_control_queue_name,
+        expires=_settings.analise_materializacao_dedup_window_seconds,
     )
     return True
 
 
 def _enfileirar_campanha_materializacao(campanha_id: str, *, countdown: int | None = None) -> bool:
-    blocked, _reason_code, _blocking_ingestions = _enfileiramento_materializacao_bloqueado()
-    if blocked:
-        return False
-    materializar_analise_campanha_task.apply_async(
-        args=(campanha_id,),
-        countdown=0 if countdown is None else countdown,
-        queue=_settings.analise_materializacao_queue_name,
-    )
-    return True
+    return _publicar_orquestracao_campanha(campanha_id, countdown=countdown)
 
 
 @celery_app.task(bind=True, name="app.worker.tasks.materializar_analise_companhia_task", **_RETRY_KWARGS)  # type: ignore[untyped-decorator]
@@ -543,7 +554,11 @@ def materializar_analise_companhia_task(
 
 
 @celery_app.task(bind=True, name="app.worker.tasks.materializar_analise_campanha_task", **_RETRY_KWARGS)  # type: ignore[untyped-decorator]
-def materializar_analise_campanha_task(self: Any, campanha_id: str) -> dict[str, Any]:
+def materializar_analise_campanha_task(
+    self: Any,
+    campanha_id: str,
+    orchestration_lock_token: str | None = None,
+) -> dict[str, Any]:
     from sqlalchemy import func, select
 
     from app.models.analise import AnaliseMaterializacaoCampanha
@@ -551,11 +566,16 @@ def materializar_analise_campanha_task(self: Any, campanha_id: str) -> dict[str,
         _recalcular_materializacao_campanha,
         claim_materializacao_campanha_chunks,
         contar_chunks_ativos_campanha,
+        contar_chunks_ativos_global,
+        limite_chunks_ativos_global,
         listar_chunks_ativos_campanha,
         obter_chunks_stale_ativos,
         obter_estado_gate_materializacao,
         recuperar_chunks_materializacao_stale,
     )
+
+    if orchestration_lock_token:
+        cache.release_lock(_chave_lock_orquestracao_campanha(campanha_id), orchestration_lock_token)
 
     db = SessionLocal()
     try:
@@ -655,25 +675,43 @@ def materializar_analise_campanha_task(self: Any, campanha_id: str) -> dict[str,
                 "max_active_campaigns": _settings.analise_materializacao_max_active_campaigns,
             }
 
-        active_chunks = listar_chunks_ativos_campanha(db, campanha_uuid, limit=5)
-        available_chunk_slots = max(
+        active_chunks = listar_chunks_ativos_campanha(db, campanha_uuid, limit=10)
+        active_campaign_chunks = contar_chunks_ativos_campanha(db, campanha_uuid)
+        active_global_chunks = contar_chunks_ativos_global(db)
+        global_chunk_limit = limite_chunks_ativos_global()
+        campaign_chunk_slots = max(
             0,
-            _settings.analise_materializacao_max_active_chunks_per_campaign - len(active_chunks),
+            _settings.analise_materializacao_max_active_chunks_per_campaign - active_campaign_chunks,
         )
-        if available_chunk_slots <= 0:
+        if campaign_chunk_slots <= 0 or active_global_chunks >= global_chunk_limit:
+            wait_reason = (
+                "MAX_ACTIVE_CHUNKS_GLOBAL_REACHED"
+                if active_global_chunks >= global_chunk_limit
+                else "MAX_ACTIVE_CHUNKS_PER_CAMPAIGN_REACHED"
+            )
             campanha.summary = {
                 **(campanha.summary or {}),
-                "wait_reason": "MAX_ACTIVE_CHUNKS_PER_CAMPAIGN_REACHED",
-                "active_chunks": contar_chunks_ativos_campanha(db, campanha_uuid),
+                "wait_reason": wait_reason,
+                "wait_retry_scheduled_in_seconds": _settings.analise_materializacao_recovery_sweep_seconds,
+                "active_chunks": active_campaign_chunks,
                 "max_active_chunks_per_campaign": _settings.analise_materializacao_max_active_chunks_per_campaign,
+                "active_chunks_global": active_global_chunks,
+                "max_active_chunks_global": global_chunk_limit,
             }
             campanha.updated_at = datetime.now(UTC)
             db.commit()
+            _reagendar_campanha_materializacao(
+                campanha_id,
+                countdown=_settings.analise_materializacao_recovery_sweep_seconds,
+            )
             return {
                 "status": "waiting_for_chunk_slot",
                 "campanha_id": campanha_id,
-                "active_chunks": len(active_chunks),
+                "wait_reason": wait_reason,
+                "active_chunks": active_campaign_chunks,
                 "max_active_chunks_per_campaign": _settings.analise_materializacao_max_active_chunks_per_campaign,
+                "active_chunks_global": active_global_chunks,
+                "max_active_chunks_global": global_chunk_limit,
                 "active_chunk_ids_preview": [str(chunk.id) for chunk in active_chunks],
             }
 
@@ -688,6 +726,17 @@ def materializar_analise_campanha_task(self: Any, campanha_id: str) -> dict[str,
             if campanha is not None:
                 _recalcular_materializacao_campanha(db, campanha)
                 db.commit()
+                if campanha.pending_items > 0:
+                    _reagendar_campanha_materializacao(
+                        campanha_id,
+                        countdown=_settings.analise_materializacao_recovery_sweep_seconds,
+                    )
+                    return {
+                        "status": "waiting_for_chunk_slot",
+                        "campanha_id": campanha_id,
+                        "active_chunks_global": contar_chunks_ativos_global(db),
+                        "max_active_chunks_global": limite_chunks_ativos_global(),
+                    }
             return {
                 "status": "no_pending_items",
                 "campanha_id": campanha_id,
@@ -749,7 +798,7 @@ def despachar_materializacao_pendente_task(self: Any) -> dict[str, Any]:
             ).all()
         )
         for campanha in campanhas:
-            materializar_analise_campanha_task.delay(str(campanha.id))
+            _enfileirar_campanha_materializacao(str(campanha.id))
 
         return {
             "status": "dispatched",
@@ -823,7 +872,14 @@ def materializar_analise_chunk_task(self: Any, campanha_id: str, chunk_execucao_
                 "reason_code": gate.reason_code,
                 "requeued_items": len(remaining_ids),
             }
-        iniciar_chunk_execucao(db, chunk, lease_owner=lease_owner)
+        if not iniciar_chunk_execucao(db, chunk, lease_owner=lease_owner):
+            db.refresh(chunk)
+            return {
+                "status": "ignored_chunk",
+                "campanha_id": campanha_id,
+                "chunk_execucao_id": chunk_execucao_id,
+                "chunk_status": chunk.status,
+            }
         item_ids = [
             str(item_id)
             for item_id in db.scalars(
@@ -845,7 +901,13 @@ def materializar_analise_chunk_task(self: Any, campanha_id: str, chunk_execucao_
                     "campanha_id": campanha_id,
                     "chunk_execucao_id": chunk_execucao_id,
                 }
-            renovar_chunk_execucao_lease(db, chunk, lease_owner=lease_owner)
+            if not renovar_chunk_execucao_lease(db, chunk, lease_owner=lease_owner):
+                _reagendar_campanha_materializacao(campanha_id, countdown=0)
+                return {
+                    "status": "aborted_chunk",
+                    "campanha_id": campanha_id,
+                    "chunk_execucao_id": chunk_execucao_id,
+                }
             db.commit()
             gate = obter_estado_gate_materializacao(db)
             if gate.status == "red":
@@ -941,7 +1003,7 @@ def materializar_analise_chunk_task(self: Any, campanha_id: str, chunk_execucao_
             processed += 1
             chunk = db.get(AnaliseMaterializacaoChunkExecucao, chunk_uuid)
             if chunk is not None:
-                registrar_progresso_chunk_execucao(
+                progress_registered = registrar_progresso_chunk_execucao(
                     db,
                     chunk,
                     lease_owner=lease_owner,
@@ -950,6 +1012,13 @@ def materializar_analise_chunk_task(self: Any, campanha_id: str, chunk_execucao_
                     failed_items=failed_items,
                     skipped_items=skipped_items,
                 )
+                if not progress_registered:
+                    _reagendar_campanha_materializacao(campanha_id, countdown=0)
+                    return {
+                        "status": "aborted_chunk",
+                        "campanha_id": campanha_id,
+                        "chunk_execucao_id": chunk_execucao_id,
+                    }
 
         chunk = db.get(AnaliseMaterializacaoChunkExecucao, chunk_uuid)
         if chunk is not None:

@@ -56,7 +56,7 @@ This context covers the priority pipeline that acquires, normalizes, stores, and
 ## Celery rules
 
 - Validate queue names and routing when changing task behavior.
-- Ingestion workers consume `ingestion` and `ingestion_control`; materialization workers consume only `analise_materializacao`.
+- Ingestion workers consume `ingestion` and `ingestion_control`; materialization chunks consume `analise_materializacao`, while campaign orchestration and periodic control sweeps consume `analise_materializacao_control`.
 - Do not create post-ingestion fan-out that can starve ingestion or flood workers.
 - If a task changes status transitions, update monitoring expectations and tests.
 - Use explicit failure states and summaries so operators can distinguish skipped, unchanged, warning, failed, and successful work.

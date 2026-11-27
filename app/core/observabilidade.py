@@ -2,6 +2,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable
+from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from time import perf_counter
 from typing import Any, cast
@@ -9,6 +10,11 @@ from uuid import uuid4
 
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+
+request_id_context: ContextVar[str | None] = ContextVar("request_id", default=None)
+request_pool_context: ContextVar[dict[str, Any] | None] = ContextVar("request_pool", default=None)
+DB_POOL_SLOW_ACQUISITION_THRESHOLD_MS = 100.0
+HTTP_SLOW_REQUEST_THRESHOLD_SECONDS = 1.0
 
 counter_factory: Any = None
 histogram_factory: Any = None
@@ -34,7 +40,21 @@ class JsonFormatter(logging.Formatter):
             "logger": record.name,
             "mensagem": record.getMessage(),
         }
-        for campo in ("evento", "request_id", "metodo", "path", "status_code", "duracao_ms"):
+        for campo in (
+            "evento",
+            "request_id",
+            "metodo",
+            "path",
+            "status_code",
+            "duracao_ms",
+            "x_analise_source",
+            "db_pool_acquisition_count",
+            "db_pool_acquisition_total_ms",
+            "db_pool_acquisition_max_ms",
+            "db_pool_slow_acquisition_max_ms",
+            "error_type",
+            "timeout_seconds",
+        ):
             valor = getattr(record, campo, None)
             if valor is not None:
                 payload[campo] = valor
@@ -98,6 +118,28 @@ def registrar_entrega_fundamentalista(origem: str, duracao_segundos: float) -> N
         _LATENCIA_ENTREGA_FUNDAMENTALISTA.labels(origem).observe(duracao_segundos)
 
 
+def registrar_timeout_pool_banco(request: Request) -> None:
+    logging.getLogger("app.api").error(
+        "db.pool.timeout",
+        extra={
+            "evento": "db_pool_timeout",
+            "request_id": request_id_context.get()
+            or getattr(request.state, "request_id", None)
+            or request.headers.get("x-request-id"),
+            "metodo": request.method,
+            "path": request.url.path,
+            "error_type": "sqlalchemy.exc.TimeoutError",
+            "timeout_seconds": _database_pool_timeout_seconds(),
+        },
+    )
+
+
+def _database_pool_timeout_seconds() -> float:
+    from app.core.config import get_settings
+
+    return get_settings().database_pool_timeout_seconds
+
+
 class ObservabilidadeMiddleware(BaseHTTPMiddleware):
     def __init__(self, app: Callable[..., Any], *, habilitar_metricas: bool) -> None:
         super().__init__(app)
@@ -106,6 +148,10 @@ class ObservabilidadeMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         request_id = request.headers.get("x-request-id", str(uuid4()))
+        request.state.request_id = request_id
+        request_token: Token[str | None] = request_id_context.set(request_id)
+        pool_context: dict[str, Any] = {"acquisitions_ms": []}
+        pool_token: Token[dict[str, Any] | None] = request_pool_context.set(pool_context)
         inicio = perf_counter()
         status_code = 500
         response = None
@@ -127,15 +173,27 @@ class ObservabilidadeMiddleware(BaseHTTPMiddleware):
             duracao = perf_counter() - inicio
             rota = request.scope.get("route")
             rota_normalizada = request.url.path if rota is None else getattr(rota, "path", request.url.path)
-            self.logger.info(
-                "request.finalizada",
+            acquisitions_ms = cast(list[float], pool_context["acquisitions_ms"])
+            slow_waits = [
+                elapsed for elapsed in acquisitions_ms if elapsed >= DB_POOL_SLOW_ACQUISITION_THRESHOLD_MS
+            ]
+            source = response.headers.get("X-Analise-Source") if response is not None else None
+            slow_request = duracao >= HTTP_SLOW_REQUEST_THRESHOLD_SECONDS
+            self.logger.log(
+                logging.WARNING if slow_request else logging.INFO,
+                "request.lenta" if slow_request else "request.finalizada",
                 extra={
-                    "evento": "http_request",
+                    "evento": "http_request_slow" if slow_request else "http_request",
                     "request_id": request_id,
                     "metodo": request.method,
                     "path": rota_normalizada,
                     "status_code": status_code,
                     "duracao_ms": round(duracao * 1000, 3),
+                    "x_analise_source": source,
+                    "db_pool_acquisition_count": len(acquisitions_ms),
+                    "db_pool_acquisition_total_ms": round(sum(acquisitions_ms), 3),
+                    "db_pool_acquisition_max_ms": round(max(acquisitions_ms), 3) if acquisitions_ms else None,
+                    "db_pool_slow_acquisition_max_ms": round(max(slow_waits), 3) if slow_waits else None,
                 },
             )
             if self.habilitar_metricas and _CONTADOR_REQUISICOES is not None and _LATENCIA_REQUISICOES is not None:
@@ -143,6 +201,8 @@ class ObservabilidadeMiddleware(BaseHTTPMiddleware):
                 _LATENCIA_REQUISICOES.labels(request.method, rota_normalizada).observe(duracao)
             if response is not None:
                 response.headers["x-request-id"] = request_id
+            request_pool_context.reset(pool_token)
+            request_id_context.reset(request_token)
 
 
 def criar_app_metricas() -> object | None:

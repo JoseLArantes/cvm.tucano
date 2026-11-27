@@ -10,7 +10,12 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from app.api.auth import validar_token_api
 from app.api.routers import protected_router, public_router
 from app.core.config import Settings, get_settings
-from app.core.observabilidade import ObservabilidadeMiddleware, configurar_logging, criar_app_metricas
+from app.core.observabilidade import (
+    ObservabilidadeMiddleware,
+    configurar_logging,
+    criar_app_metricas,
+    registrar_timeout_pool_banco,
+)
 from app.mcp.security import McpAuthError, validate_http_bearer
 from app.mcp.settings import McpSettings, get_mcp_settings
 
@@ -193,7 +198,8 @@ app.add_middleware(ObservabilidadeMiddleware, habilitar_metricas=settings.enable
 
 
 @app.exception_handler(SQLAlchemyTimeoutError)
-async def responder_pool_banco_saturado(_: Request, __: SQLAlchemyTimeoutError) -> JSONResponse:
+async def responder_pool_banco_saturado(request: Request, __: SQLAlchemyTimeoutError) -> JSONResponse:
+    registrar_timeout_pool_banco(request)
     return JSONResponse(
         status_code=503,
         content={

@@ -484,7 +484,8 @@ class AnaliseMaterializacaoFilaSnapshot(BaseModel):
     materialization_scheduled_tasks: int = Field(description="Quantidade de tasks de materialização agendadas nos workers.")
     materialization_orchestrator_active_tasks: int = Field(description="Quantidade de tasks orquestradoras de campanhas ativas.")
     materialization_chunk_active_tasks: int = Field(description="Quantidade de tasks de chunk ativas.")
-    materialization_queue_depth: int | None = Field(default=None, description="Profundidade observada da fila dedicada de materialização, quando disponível.")
+    materialization_queue_depth: int | None = Field(default=None, description="Profundidade observada da fila de chunks e materializações individuais, quando disponível.")
+    materialization_control_queue_depth: int | None = Field(default=None, description="Profundidade observada da fila exclusiva de orquestração e varreduras de controle, quando disponível.")
 
 
 class AnaliseMaterializacaoCampanhaResumo(BaseModel):

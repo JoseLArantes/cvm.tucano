@@ -63,3 +63,24 @@ ConfigMap name used by application components.
 {{- define "tucano-cvm.configMapName" -}}
 {{- printf "%s-env" (include "tucano-cvm.fullname" .) }}
 {{- end }}
+
+{{/* PostgreSQL CA mounted by app containers when direct TLS is enabled. */}}
+{{- define "tucano-cvm.postgresCaVolume" -}}
+{{- if .Values.postgresTls.enabled }}
+- name: postgres-ca
+  secret:
+    secretName: {{ required "Set postgresTls.secretName to a Secret containing the PostgreSQL CA." .Values.postgresTls.secretName }}
+    items:
+      - key: {{ .Values.postgresTls.secretKey | quote }}
+        path: ca.crt
+{{- end }}
+{{- end }}
+
+{{- define "tucano-cvm.postgresCaMount" -}}
+{{- if .Values.postgresTls.enabled }}
+- name: postgres-ca
+  mountPath: {{ .Values.postgresTls.caPath | quote }}
+  subPath: ca.crt
+  readOnly: true
+{{- end }}
+{{- end }}

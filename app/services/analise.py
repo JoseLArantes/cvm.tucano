@@ -13,9 +13,11 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
 
-from sqlalchemy import and_, delete, desc, func, insert, or_, select
+from sqlalchemy import and_, delete, desc, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -6179,7 +6181,15 @@ def obter_controle_materializacao(db: Session) -> AnaliseMaterializacaoControle:
     if controle is None:
         controle = AnaliseMaterializacaoControle(id=1, mode="auto")
         db.add(controle)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # Outra reserva concorrente pode ter criado o registro singleton primeiro.
+            db.rollback()
+            controle_existente = db.get(AnaliseMaterializacaoControle, 1)
+            if controle_existente is None:
+                raise
+            return controle_existente
         db.refresh(controle)
     return controle
 
@@ -6702,6 +6712,17 @@ def _stale_cutoff(now: datetime | None = None) -> datetime:
     return reference - timedelta(seconds=_settings.analise_materializacao_stale_grace_seconds)
 
 
+def limite_chunks_ativos_global() -> int:
+    configured_limit = _settings.analise_materializacao_max_active_chunks
+    if configured_limit > 0:
+        return configured_limit
+    return max(
+        1,
+        _settings.analise_materializacao_worker_replicas
+        * _settings.analise_materializacao_worker_concurrency,
+    )
+
+
 def _coerce_utc_datetime(value: datetime | None) -> datetime | None:
     if value is None:
         return None
@@ -6751,14 +6772,24 @@ def listar_chunks_ativos_campanha(
     limit: int | None = None,
 ) -> list[AnaliseMaterializacaoChunkExecucao]:
     now = datetime.now(UTC)
+    queued_timeout_cutoff = now - timedelta(seconds=_settings.analise_materializacao_queued_chunk_timeout_seconds)
     stmt = (
         select(AnaliseMaterializacaoChunkExecucao)
         .where(
             AnaliseMaterializacaoChunkExecucao.campanha_id == campanha_id,
             AnaliseMaterializacaoChunkExecucao.status.in_(("queued", "running")),
             or_(
-                AnaliseMaterializacaoChunkExecucao.lease_expires_at.is_(None),
-                AnaliseMaterializacaoChunkExecucao.lease_expires_at >= now,
+                and_(
+                    AnaliseMaterializacaoChunkExecucao.status == "queued",
+                    AnaliseMaterializacaoChunkExecucao.created_at >= queued_timeout_cutoff,
+                ),
+                and_(
+                    AnaliseMaterializacaoChunkExecucao.status == "running",
+                    or_(
+                        AnaliseMaterializacaoChunkExecucao.lease_expires_at.is_(None),
+                        AnaliseMaterializacaoChunkExecucao.lease_expires_at >= _stale_cutoff(now),
+                    ),
+                ),
             ),
         )
         .order_by(AnaliseMaterializacaoChunkExecucao.created_at.asc())
@@ -6770,6 +6801,32 @@ def listar_chunks_ativos_campanha(
 
 def contar_chunks_ativos_campanha(db: Session, campanha_id: uuid.UUID) -> int:
     return len(listar_chunks_ativos_campanha(db, campanha_id))
+
+
+def contar_chunks_ativos_global(db: Session) -> int:
+    now = datetime.now(UTC)
+    queued_timeout_cutoff = now - timedelta(seconds=_settings.analise_materializacao_queued_chunk_timeout_seconds)
+    return int(
+        db.scalar(
+            select(func.count(AnaliseMaterializacaoChunkExecucao.id)).where(
+                AnaliseMaterializacaoChunkExecucao.status.in_(("queued", "running")),
+                or_(
+                    and_(
+                        AnaliseMaterializacaoChunkExecucao.status == "queued",
+                        AnaliseMaterializacaoChunkExecucao.created_at >= queued_timeout_cutoff,
+                    ),
+                    and_(
+                        AnaliseMaterializacaoChunkExecucao.status == "running",
+                        or_(
+                            AnaliseMaterializacaoChunkExecucao.lease_expires_at.is_(None),
+                            AnaliseMaterializacaoChunkExecucao.lease_expires_at >= _stale_cutoff(now),
+                        ),
+                    ),
+                ),
+            )
+        )
+        or 0
+    )
 
 
 def contar_chunks_stale_campanha(db: Session, campanha_id: uuid.UUID) -> int:
@@ -6792,10 +6849,20 @@ def obter_chunks_stale_ativos(
     chunk_execucao_id: uuid.UUID | None = None,
     limit: int | None = None,
 ) -> list[AnaliseMaterializacaoChunkExecucao]:
+    now = datetime.now(UTC)
+    queued_timeout_cutoff = now - timedelta(seconds=_settings.analise_materializacao_queued_chunk_timeout_seconds)
     stmt = select(AnaliseMaterializacaoChunkExecucao).where(
-        AnaliseMaterializacaoChunkExecucao.status.in_(("queued", "running")),
-        AnaliseMaterializacaoChunkExecucao.lease_expires_at.is_not(None),
-        AnaliseMaterializacaoChunkExecucao.lease_expires_at < _stale_cutoff(),
+        or_(
+            and_(
+                AnaliseMaterializacaoChunkExecucao.status == "queued",
+                AnaliseMaterializacaoChunkExecucao.created_at < queued_timeout_cutoff,
+            ),
+            and_(
+                AnaliseMaterializacaoChunkExecucao.status == "running",
+                AnaliseMaterializacaoChunkExecucao.lease_expires_at.is_not(None),
+                AnaliseMaterializacaoChunkExecucao.lease_expires_at < _stale_cutoff(now),
+            ),
+        )
     )
     if campanha_id is not None:
         stmt = stmt.where(AnaliseMaterializacaoChunkExecucao.campanha_id == campanha_id)
@@ -6804,6 +6871,7 @@ def obter_chunks_stale_ativos(
     stmt = stmt.order_by(AnaliseMaterializacaoChunkExecucao.lease_expires_at.asc())
     if limit is not None:
         stmt = stmt.limit(limit)
+    stmt = stmt.with_for_update(skip_locked=True)
     return list(db.scalars(stmt).all())
 
 
@@ -6953,6 +7021,15 @@ def claim_materializacao_campanha_chunks(
     if max_chunks <= 0:
         return []
     now = datetime.now(UTC)
+    # Todas as campanhas reservam sob a mesma linha de controle para serializar o limite global.
+    obter_controle_materializacao(db)
+    controle = db.scalar(
+        select(AnaliseMaterializacaoControle)
+        .where(AnaliseMaterializacaoControle.id == 1)
+        .with_for_update()
+    )
+    if controle is None:
+        return []
     campanha = db.scalar(
         select(AnaliseMaterializacaoCampanha)
         .where(AnaliseMaterializacaoCampanha.id == campanha_id)
@@ -6960,7 +7037,24 @@ def claim_materializacao_campanha_chunks(
     )
     if campanha is None:
         return []
-    available_chunk_slots = max(0, max_chunks - contar_chunks_ativos_campanha(db, campanha_id))
+    active_campaigns = int(
+        db.scalar(
+            select(func.count(AnaliseMaterializacaoCampanha.id)).where(
+                AnaliseMaterializacaoCampanha.status == "running",
+                AnaliseMaterializacaoCampanha.id != campanha_id,
+            )
+        )
+        or 0
+    )
+    if campanha.status != "running" and active_campaigns >= _settings.analise_materializacao_max_active_campaigns:
+        return []
+    global_capacity = limite_chunks_ativos_global()
+    global_active_chunks = contar_chunks_ativos_global(db)
+    campaign_active_chunks = contar_chunks_ativos_campanha(db, campanha_id)
+    available_chunk_slots = min(
+        max(0, global_capacity - global_active_chunks),
+        max(0, max_chunks - campaign_active_chunks),
+    )
     if available_chunk_slots <= 0:
         return []
     claimed_chunks: list[tuple[AnaliseMaterializacaoChunkExecucao, list[AnaliseMaterializacaoCampanhaItem]]] = []
@@ -7028,15 +7122,36 @@ def renovar_chunk_execucao_lease(
     chunk: AnaliseMaterializacaoChunkExecucao,
     *,
     lease_owner: str | None = None,
-) -> AnaliseMaterializacaoChunkExecucao:
+) -> bool:
     now = datetime.now(UTC)
+    values: dict[str, Any] = {
+        "heartbeat_at": now,
+        "lease_expires_at": _lease_expires_at_from(now),
+        "updated_at": now,
+    }
     if lease_owner is not None:
-        chunk.lease_owner = lease_owner
+        values["lease_owner"] = lease_owner
+    conditions = [
+        AnaliseMaterializacaoChunkExecucao.id == chunk.id,
+        AnaliseMaterializacaoChunkExecucao.status == "running",
+    ]
+    if lease_owner is not None:
+        conditions.append(AnaliseMaterializacaoChunkExecucao.lease_owner == lease_owner)
+    result = cast(
+        CursorResult[Any],
+        db.execute(update(AnaliseMaterializacaoChunkExecucao).where(*conditions).values(**values)),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        db.refresh(chunk)
+        return False
     chunk.heartbeat_at = now
     chunk.lease_expires_at = _lease_expires_at_from(now)
     chunk.updated_at = now
+    if lease_owner is not None:
+        chunk.lease_owner = lease_owner
     db.flush()
-    return chunk
+    return True
 
 
 def iniciar_chunk_execucao(
@@ -7044,13 +7159,32 @@ def iniciar_chunk_execucao(
     chunk: AnaliseMaterializacaoChunkExecucao,
     *,
     lease_owner: str | None,
-) -> AnaliseMaterializacaoChunkExecucao:
-    chunk.status = "running"
-    chunk.started_at = chunk.started_at or datetime.now(UTC)
-    renovar_chunk_execucao_lease(db, chunk, lease_owner=lease_owner)
+) -> bool:
+    now = datetime.now(UTC)
+    result = cast(
+        CursorResult[Any],
+        db.execute(
+            update(AnaliseMaterializacaoChunkExecucao)
+            .where(
+                AnaliseMaterializacaoChunkExecucao.id == chunk.id,
+                AnaliseMaterializacaoChunkExecucao.status == "queued",
+            )
+            .values(
+                status="running",
+                started_at=now,
+                heartbeat_at=now,
+                lease_expires_at=_lease_expires_at_from(now),
+                lease_owner=lease_owner,
+                updated_at=now,
+            )
+        ),
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        return False
     db.commit()
     db.refresh(chunk)
-    return chunk
+    return True
 
 
 def registrar_progresso_chunk_execucao(
@@ -7062,7 +7196,7 @@ def registrar_progresso_chunk_execucao(
     success_items: int,
     failed_items: int,
     skipped_items: int = 0,
-) -> AnaliseMaterializacaoChunkExecucao:
+) -> bool:
     chunk.processed_items = processed_items
     chunk.success_items = success_items
     chunk.failed_items = failed_items
@@ -7073,10 +7207,11 @@ def registrar_progresso_chunk_execucao(
         "failed_items": failed_items,
         "skipped_items": skipped_items,
     }
-    renovar_chunk_execucao_lease(db, chunk, lease_owner=lease_owner)
+    if not renovar_chunk_execucao_lease(db, chunk, lease_owner=lease_owner):
+        return False
     db.commit()
     db.refresh(chunk)
-    return chunk
+    return True
 
 
 def finalizar_chunk_execucao(
@@ -7091,6 +7226,22 @@ def finalizar_chunk_execucao(
     summary: dict[str, Any] | None = None,
 ) -> AnaliseMaterializacaoChunkExecucao:
     finished_at = datetime.now(UTC)
+    allowed_statuses = ("stale",) if status == "stale" else ("queued", "running") if status == "cancelled" else ("running",)
+    claimed = cast(
+        CursorResult[Any],
+        db.execute(
+            update(AnaliseMaterializacaoChunkExecucao)
+            .where(
+                AnaliseMaterializacaoChunkExecucao.id == chunk.id,
+                AnaliseMaterializacaoChunkExecucao.status.in_(allowed_statuses),
+            )
+            .values(status=status)
+        ),
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        db.refresh(chunk)
+        return chunk
     chunk.status = status
     chunk.processed_items = processed_items
     chunk.success_items = success_items
@@ -7170,6 +7321,30 @@ def recuperar_chunks_materializacao_stale(
     now = datetime.now(UTC)
 
     for chunk in chunks:
+        observed_status = chunk.status
+        conditions = [
+            AnaliseMaterializacaoChunkExecucao.id == chunk.id,
+            AnaliseMaterializacaoChunkExecucao.status == observed_status,
+        ]
+        if observed_status == "queued":
+            conditions.append(AnaliseMaterializacaoChunkExecucao.created_at == chunk.created_at)
+        elif chunk.lease_expires_at is None:
+            continue
+        else:
+            conditions.append(AnaliseMaterializacaoChunkExecucao.lease_expires_at == chunk.lease_expires_at)
+        claimed_stale = cast(
+            CursorResult[Any],
+            db.execute(
+                update(AnaliseMaterializacaoChunkExecucao)
+                .where(*conditions)
+                .values(status="stale", updated_at=now)
+            ),
+        )
+        if claimed_stale.rowcount != 1:
+            db.rollback()
+            continue
+        chunk.status = "stale"
+        chunk.updated_at = now
         chunk_ids.append(str(chunk.id))
         affected_campaigns.add(str(chunk.campanha_id))
         items = list(
@@ -7214,7 +7389,10 @@ def recuperar_chunks_materializacao_stale(
             processed_items=chunk.processed_items,
             success_items=chunk.success_items,
             failed_items=chunk.failed_items,
-            summary={"reason": "STALE_CHUNK_RECOVERED"},
+            summary={
+                "reason": "STALE_CHUNK_RECOVERED",
+                "reason_code": "QUEUE_WAIT_EXPIRED" if observed_status == "queued" else "HEARTBEAT_EXPIRED",
+            },
         )
         campanha = db.get(AnaliseMaterializacaoCampanha, chunk.campanha_id)
         if campanha is not None:

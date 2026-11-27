@@ -44,4 +44,12 @@ spec:
                   name: {{ $val.secretName }}
                   key: {{ $val.secretKey }}
             {{- end }}
+          {{- if .Values.postgresTls.enabled }}
+          volumeMounts:
+            {{- include "tucano-cvm.postgresCaMount" . | nindent 12 }}
+          {{- end }}
+      {{- if .Values.postgresTls.enabled }}
+      volumes:
+        {{- include "tucano-cvm.postgresCaVolume" . | nindent 8 }}
+      {{- end }}
 {{- end }}

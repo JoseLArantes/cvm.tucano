@@ -263,7 +263,8 @@ Ingestao e materializacao usam filas separadas:
 | --- | --- |
 | `ingestion` | cadastro, preparação de ZIP, CSV e finalização admitidos |
 | `ingestion_control` | seleção global, outbox e reconciliação da fila de ingestão |
-| `analise_materializacao` | chunks e campanhas de materializacao |
+| `analise_materializacao` | chunks e materializacoes individuais |
+| `analise_materializacao_control` | orquestracao de campanhas e sweeps de controle |
 
 O worker de ingestão pesado consome somente `ingestion`. Um worker de controle separado consome `ingestion_control` e
 `celery`, preservando capacidade para seleção, outbox e recovery enquanto uma etapa usa CPU ou banco. O PostgreSQL
@@ -278,6 +279,10 @@ sejam persistidas. O worker revalida a fila antes de iniciar um ZIP e devolve um
 original se um CSV tiver passado à frente.
 
 O gate de materializacao bloqueia a execucao de novos chunks de materializacao quando ha ingestao ativa ou pausa manual. Ele nao bloqueia workers de ingestao.
+
+O worker `materialization-control-worker` consome somente `analise_materializacao_control`, com uma replica e concorrencia 1. O worker de materializacao consome chunks em `analise_materializacao`. A janela global de chunks ativos e derivada de `materializationWorker.replicaCount x materializationWorker.concurrency`; `materializationWorker.maxActiveChunks` define um limite explicito quando maior que zero. O limite por campanha continua sendo aplicado dentro dessa janela. Chunks `queued` vencem pelo tempo maximo de espera na fila; chunks `running` vencem por lease sem heartbeat, e o monitoramento registra esses motivos separadamente.
+
+No endpoint `GET /analise/materializacoes/monitoramento`, consulte `fila.materialization_queue_depth` e `fila.materialization_control_queue_depth` separadamente. Os dois valores sao amostras do Redis; campanhas, itens e chunks persistidos no PostgreSQL sao a fonte autoritativa quando o broker esta indisponivel.
 
 ## Limpeza transitoria
 

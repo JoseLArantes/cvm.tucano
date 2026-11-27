@@ -45,6 +45,8 @@ spec:
                   key: TUCANO_CVM_TOKEN
             - name: INGESTION_WORKER_CONCURRENCY
               value: {{ .Values.worker.concurrency | quote }}
+            - name: DB_PGBOUNCER_DATABASE_NAME
+              value: "cvm_workers"
             {{- range $key, $val := .Values.secretEnv }}
             - name: {{ $key }}
               valueFrom:
@@ -54,16 +56,22 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
-          {{- if .Values.persistence.enabled }}
+          {{- if or .Values.persistence.enabled .Values.postgresTls.enabled }}
           volumeMounts:
+            {{- include "tucano-cvm.postgresCaMount" . | nindent 12 }}
+            {{- if .Values.persistence.enabled }}
             - name: data
               mountPath: {{ .Values.persistence.mountPath }}
+            {{- end }}
           {{- end }}
-      {{- if .Values.persistence.enabled }}
+      {{- if or .Values.persistence.enabled .Values.postgresTls.enabled }}
       volumes:
+        {{- include "tucano-cvm.postgresCaVolume" . | nindent 8 }}
+        {{- if .Values.persistence.enabled }}
         - name: data
           persistentVolumeClaim:
             claimName: {{ if .Values.persistence.existingClaim }}{{ .Values.persistence.existingClaim }}{{ else }}{{ include "tucano-cvm.fullname" . }}-data{{ end }}
+        {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

@@ -44,7 +44,9 @@ For ingestion internals, also read `app/services/ingestion/CONTEXT.md`.
 - The default Fundamentalist Read Model is prewarmed after successful canonical materialization. Other exact canonical contexts may be persisted on first read.
 - Version delivery caches by the complete analysis context, calculation version, and canonical materialization generation.
 - Redis failure must degrade to the persisted read model or service compilation without changing the public response payload.
-- Use the dedicated `analise_materializacao` queue for materialization work.
+- Use `analise_materializacao` for chunks and individual materialization work, and `analise_materializacao_control` for campaign orchestration and recovery/reconciliation sweeps.
+- Keep one materialization-control consumer at concurrency 1. Coalesce campaign orchestration with an owner-token Redis lock; persisted campaign state remains the recovery source.
+- Limit active chunks globally to worker replicas x concurrency unless an explicit global cap is configured; apply the per-campaign cap inside the global window.
 - Keep ingestion operational priority above materialization.
 - The admission gate must block new chunks during active ingestion or manual pause.
 - Do not reintroduce massive post-ingestion per-company fan-out.
