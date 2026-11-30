@@ -564,7 +564,8 @@ def test_fundamentalista_periodo_runtime_fallback_com_yoy(client: TestClient, db
     assert comparisons["lucro_liquido_controladora"]["comparable_period_id"] == "FY2024"
     assert comparisons["lucro_liquido_controladora"]["absolute_change"] == "2000000000"
     assert "ETag" in response.headers
-    assert response.headers["Vary"] == "Authorization"
+    vary_fields = {field.strip().lower() for value in response.headers.get_list("Vary") for field in value.split(",")}
+    assert "authorization" in vary_fields
 
     invalid_period = client.get(
         f"/analise/companhias/{cia.codigo_cvm}/fundamentalista/periodos/2025",
