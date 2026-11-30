@@ -2022,10 +2022,17 @@ def obter_analise_series(
     description=(
         "Entrega até 10 exercícios ou 12 trimestres isolados, com valores decimais, referências e resumos. "
         "O corte informacional é obrigatório. Recortes sem materialização retornam `not_materialized`. "
+        "O corte corrente pode usar a projeção persistida para a geração vigente. "
         "Respostas canônicas aceitam `If-None-Match` para revalidação."
     ),
     responses={
-        200: {"headers": {"ETag": {"schema": {"type": "string"}, "description": "Validador do resultado canônico."}}},
+        200: {"headers": {
+            "ETag": {"schema": {"type": "string"}, "description": "Validador do resultado canônico."},
+            "X-Analise-Source": {
+                "schema": {"type": "string"},
+                "description": "Origem da resposta; `db_projection` identifica a projeção persistida.",
+            },
+        }},
         304: {"description": "Representação canônica inalterada."},
         503: {"description": "Leitura temporariamente indisponível."},
     },

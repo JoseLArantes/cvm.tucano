@@ -525,3 +525,28 @@ Erros operacionais:
 - `503 TASK_INSPECTION_UNAVAILABLE`: inspeção Celery indisponível; resposta inclui `retryable=true` e `Retry-After`.
 
 Um sweep periódico executa apenas a promoção segura de `completion_pending` para `success`. Estados sem evidência suficiente permanecem inalterados.
+
+## Projeção da Matriz Fundamentalista
+
+A geração canônica bem-sucedida registra a pendência da matriz na mesma
+transação dos fatos. Depois do commit, o controle despacha o trabalho para a
+fila de materialização. O worker publica anual e trimestral juntos por
+companhia e escopo. Pausa manual e ingestão ativa continuam bloqueando novos
+trabalhos. A recuperação periódica existente retoma pendências e reservas
+vencidas mesmo se o sinal para o Celery se perder.
+
+Para liberar em canário, aplique a migração e configure
+`ANALISE_MATRIZ_PROJECTION_CVM_CODES` com os códigos CVM separados por vírgula.
+Para Petrobras, WEG, Itaú e Vivara, use `9512,5410,19348,24805`.
+A lista vazia abrange todos os emissores ativos com geração elegível.
+Habilite `ANALISE_MATRIZ_PROJECTION_WRITE_ENABLED` e execute
+`python -m app.analytics.matrix_projection_cli` no ambiente do CVM para
+registrar a carga inicial em lotes. O comando pode ser repetido e aceita
+`--after-code` para retomar a listagem. Após comparar os recortes canônicos,
+habilite `ANALISE_MATRIZ_PROJECTION_READ_ENABLED`. Ambas as flags começam
+desligadas. Desligar a leitura volta ao caminho canônico da Etapa 1.
+
+Observe `matrix_projection.result` com `trigger=generation` e resultado
+`published` ou `verified` para medir o atraso após a geração canônica,
+`matrix_projection.blocked` para identificar pausas e
+`X-Analise-Source` para acompanhar a origem da leitura.

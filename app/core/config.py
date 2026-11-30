@@ -184,6 +184,9 @@ class Settings(BaseSettings):
         default=True,
         alias="ANALISE_FUNDAMENTALISTA_SNAPSHOT_ENABLED",
     )
+    analise_matriz_projection_write_enabled: bool = Field(default=False, alias="ANALISE_MATRIZ_PROJECTION_WRITE_ENABLED")
+    analise_matriz_projection_read_enabled: bool = Field(default=False, alias="ANALISE_MATRIZ_PROJECTION_READ_ENABLED")
+    analise_matriz_projection_cvm_codes: str = Field(default="", alias="ANALISE_MATRIZ_PROJECTION_CVM_CODES")
     analise_fundamentalista_prewarm_enabled: bool = Field(
         default=True,
         alias="ANALISE_FUNDAMENTALISTA_PREWARM_ENABLED",

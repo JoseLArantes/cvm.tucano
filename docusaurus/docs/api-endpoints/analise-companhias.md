@@ -189,6 +189,17 @@ Quando faltar a composição de capital da versão elegível, a lista de indispo
 
 Outros motivos incluem LPA ausente ou conflitante na mesma classe e modalidade, moeda incompatível, balanço ambíguo ou quantidade de ações em circulação inválida. Um valor zero divulgado continua disponível. Para investigar um valor, use `provenance` e o detalhe do `evidence_id`. A evidência mantém conta, formulário, versão, data e, quando disponíveis, o rótulo original e o local no CSV.
 
+## `GET /analise/companhias/{codigo_cvm}/series/matriz`
+
+Retorna até 10 exercícios ou 12 trimestres isolados nos escopos consolidado e
+individual, com valores, unidades, lacunas, referências e resumos.
+O parâmetro `as_of` é obrigatório. A visão corrente usa o dia de São Paulo.
+
+Em um miss do Redis, a leitura corrente pode usar a projeção PostgreSQL que
+corresponde à geração e à vigência solicitadas. Nesse caso a origem é
+`X-Analise-Source: db_projection`. A leitura canônica atende cortes históricos
+e recortes sem projeção válida. Envie `If-None-Match` para revalidar.
+
 ## `GET /analise/companhias/{codigo_cvm}/series/diagnostico`
 
 Usa os mesmos filtros de `/series`, mas retorna uma explicação operacional de lacunas.

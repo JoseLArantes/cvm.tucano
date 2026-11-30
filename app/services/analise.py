@@ -2382,7 +2382,11 @@ def _latest_successful_materialization(
             AnaliseMaterializacaoExecucao.status == "success",
             AnaliseMaterializacaoExecucao.coverage_complete.is_(True),
         )
-        .order_by(AnaliseMaterializacaoExecucao.finished_at.desc(), AnaliseMaterializacaoExecucao.created_at.desc())
+        .order_by(
+            AnaliseMaterializacaoExecucao.finished_at.desc(),
+            AnaliseMaterializacaoExecucao.created_at.desc(),
+            AnaliseMaterializacaoExecucao.id.desc(),
+        )
         .limit(1)
     )
     return cast(
@@ -6212,11 +6216,14 @@ def pausar_controle_materializacao(
 
 
 def retomar_controle_materializacao(db: Session) -> AnaliseMaterializacaoControle:
+    from app.services.analise_matriz_projection import signal_projection_dispatch
+
     controle = obter_controle_materializacao(db)
     controle.mode = "auto"
     controle.reason = None
     controle.updated_at = datetime.now(UTC)
     db.commit()
+    signal_projection_dispatch()
     db.refresh(controle)
     return controle
 
@@ -7515,6 +7522,8 @@ def materializar_analise_companhia(
     task_id: str | None = None,
     position_in_chunk: int | None = None,
 ) -> AnaliseMaterializacaoExecucao:
+    from app.services.analise_matriz_projection import commit_matrix_generation
+
     last_commit_time = 0.0
 
     def atualizar_execucao_progresso(
@@ -7650,6 +7659,7 @@ def materializar_analise_companhia(
     )
     db.add(execucao)
     db.flush()
+    execution_id = execucao.id
 
     try:
         if not all_knowledge_dates or not execution_knowledge_dates:
@@ -7681,7 +7691,7 @@ def materializar_analise_companhia(
                     "fact_revisions": 0,
                 },
             }
-            db.commit()
+            commit_matrix_generation(db, execucao)
             db.refresh(execucao)
             return execucao
 
@@ -7950,7 +7960,7 @@ def materializar_analise_companhia(
                 "fact_revisions": len(fact_revisions_payloads),
             },
         }
-        db.commit()
+        commit_matrix_generation(db, execucao)
         db.refresh(execucao)
         snapshot_status = "disabled"
         snapshot_source: str | None = None
@@ -7964,6 +7974,7 @@ def materializar_analise_companhia(
                     snapshot_status = "success" if snapshot_result is not None else "disabled"
                     snapshot_source = snapshot_result.source if snapshot_result is not None else None
                 except Exception as exc:
+                    db.rollback()
                     snapshot_status = "failed"
                     logger.exception(
                         "Falha no prewarm fundamentalista codigo_cvm=%s execution_id=%s",
@@ -7983,15 +7994,18 @@ def materializar_analise_companhia(
         db.refresh(execucao)
         return execucao
     except Exception:
-        execucao.status = "failed"
-        execucao.coverage_complete = False
-        execucao.finished_at = datetime.now(UTC)
-        execucao.updated_at = execucao.finished_at
-        execucao.summary = {
-            **(execucao.summary or {}),
-            "error": "materialization_failed",
-        }
-        db.commit()
+        db.rollback()
+        persisted_execution = db.get(AnaliseMaterializacaoExecucao, execution_id)
+        if persisted_execution is not None and persisted_execution.status == "running":
+            persisted_execution.status = "failed"
+            persisted_execution.coverage_complete = False
+            persisted_execution.finished_at = datetime.now(UTC)
+            persisted_execution.updated_at = persisted_execution.finished_at
+            persisted_execution.summary = {
+                **(persisted_execution.summary or {}),
+                "error": "materialization_failed",
+            }
+            db.commit()
         raise
 
 

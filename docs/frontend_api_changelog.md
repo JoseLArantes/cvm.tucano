@@ -4,6 +4,7 @@ Este arquivo registra apenas mudancas com impacto consumivel por clientes da API
 
 ## 2026-11-30 · Matriz contábil canônica
 
+- A leitura corrente pode usar a projeção persistida, identificada por `X-Analise-Source: db_projection`. O corpo, os filtros e a leitura histórica mantêm o mesmo contrato. A atualização da versão do validador pode gerar um `200` na primeira revalidação após a publicação.
 - `GET /analise/companhias/{codigo_cvm}/series/matriz` entrega até 10 exercícios em `annual` ou 12 trimestres isolados em `quarterly`. Aceita `escopo` e exige `as_of`.
 - As linhas incluem valores decimais, unidade, motivos de ausência e referências documentais. O corpo inclui a geração canônica, YoY, médias por horizonte com contagem, CAGR anual e LTM com quatro trimestres consecutivos.
 - `not_materialized` identifica recortes sem série preparada. Respostas canônicas incluem `ETag` e aceitam `If-None-Match` para obter `304`.

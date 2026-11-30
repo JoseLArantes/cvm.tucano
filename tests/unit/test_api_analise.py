@@ -1,15 +1,19 @@
+import os
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
 from _pytest.monkeypatch import MonkeyPatch
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine, delete, event, func, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.api import analise_matriz as matrix_api
 from app.api.routers import analise as analise_router
 from app.core.config import get_settings
+from app.db.base import Base
 from app.models.analise import (
     AnaliseContextoRevision,
     AnaliseFatoRevision,
@@ -20,6 +24,7 @@ from app.models.analise import (
     AnaliseMaterializacaoExecucao,
     AnaliseMaterializacaoReconciliacao,
 )
+from app.models.analise_matriz import MatrixProjection, MatrixProjectionJob
 from app.models.cgvn import CgvnDocumento, CgvnPratica
 from app.models.companhia import Companhia
 from app.models.financeiro import DemonstracaoFinanceira, DocumentoFinanceiro
@@ -27,10 +32,12 @@ from app.models.fre import FreEmpregadoPosicaoGenero, FreRemuneracaoTotalOrgao
 from app.models.ipe import IpeDocumento
 from app.models.sincronizacao import ExecucaoSincronizacao
 from app.models.vlmo import VlmoConsolidado
+from app.services import analise_matriz_projection as projection
 from app.services.analise import materializar_analise_companhia
 from app.services.analise_materializacao_operacional import (
     reconcile_completion_pending_executions,
 )
+from app.worker import matrix_projection as projection_worker
 from app.worker.celery_app import celery_app
 
 
@@ -1147,6 +1154,212 @@ def test_matrix_uses_canonical_series_and_revalidates_cached_generation(
     assert conditional.status_code == 304
     assert conditional.content == b""
     assert conditional.headers["x-analise-source"] == "redis_cache"
+
+
+def _enable_projection(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(get_settings(), "analise_matriz_projection_write_enabled", True)
+    monkeypatch.setattr(get_settings(), "analise_matriz_projection_read_enabled", True)
+    monkeypatch.setattr(projection, "signal_projection_dispatch", lambda: None)
+
+
+def _exercise_projection_jobs(db: Session, monkeypatch: MonkeyPatch) -> None:
+    _enable_projection(monkeypatch)
+    company = _seed_analise_v2(db)
+    key = projection.scope_key(9512, "consolidated")
+    today = datetime.now(projection.SAO_PAULO).date()
+    first_id = materializar_analise_companhia(db, company, source="test").id
+    token = projection.claim_batch(db, datetime.now(UTC))
+    assert token is not None
+    db.commit()
+    assert projection.claim_batch(db, datetime.now(UTC)) is None
+    db.rollback()
+
+    second_id = materializar_analise_companhia(db, company, source="test").id
+    pending = db.get(MatrixProjectionJob, key, populate_existing=True)
+    assert pending is not None and pending.generation == second_id
+    db.rollback()
+    assert projection.build_and_publish(db, key, token, first_id, today) == "superseded"
+    db.rollback()
+    assert projection.build_and_publish(db, key, token, second_id, today) == "published"
+    db.rollback()
+    assert db.scalars(select(MatrixProjection)).all() == []
+    db.rollback()
+
+    assert projection.build_and_publish(db, key, token, second_id, today) == "published"
+    projection.release_batch(db, token)
+    db.commit()
+    before = {row.periodicidade: (row.content_hash, row.published_at) for row in db.scalars(select(MatrixProjection))}
+    assert set(before) == {"annual", "quarterly"}
+    third = materializar_analise_companhia(db, company, source="test")
+    token = projection.claim_batch(db, datetime.now(UTC))
+    assert token is not None
+    db.commit()
+    assert projection.build_and_publish(db, key, token, third.id, today) == "verified"
+    projection.release_batch(db, token)
+    db.commit()
+    rows = db.scalars(select(MatrixProjection).execution_options(populate_existing=True)).all()
+    assert {row.generation for row in rows} == {third.id}
+    assert {row.periodicidade: (row.content_hash, row.published_at) for row in rows} == before
+    assert projection.claim_batch(db, datetime.now(UTC)) is None
+
+
+def test_matrix_projection_defers_a_known_future_transition(db_session: Session, monkeypatch: MonkeyPatch) -> None:
+    _enable_projection(monkeypatch)
+    company = _seed_analise_v2(db_session)
+    today = datetime.now(projection.SAO_PAULO).date()
+    tomorrow = today + timedelta(days=1)
+    generation = materializar_analise_companhia(db_session, company, source="test").id
+    context = db_session.scalar(select(AnaliseContextoRevision).where(
+        AnaliseContextoRevision.codigo_cvm == 9512, AnaliseContextoRevision.known_to.is_(None),
+    ))
+    assert context is not None
+    context.known_to = tomorrow
+    db_session.commit()
+    token = projection.claim_batch(db_session, datetime.now(UTC))
+    assert token is not None
+    db_session.commit()
+    key = projection.scope_key(9512, "consolidated")
+    assert projection.build_and_publish(db_session, key, token, generation, today) == "published"
+    projection.release_batch(db_session, token)
+    db_session.commit()
+    rows = db_session.scalars(select(MatrixProjection)).all()
+    assert len(rows) == 2 and all(row.valid_until == tomorrow for row in rows)
+    job = db_session.get(MatrixProjectionJob, key)
+    assert job is not None and job.ready_at is not None
+    assert job.ready_at.replace(tzinfo=UTC).astimezone(projection.SAO_PAULO).date() == tomorrow
+    assert projection.claim_batch(db_session, datetime.now(UTC)) is None
+    assert projection.claim_batch(db_session, job.ready_at.replace(tzinfo=UTC)) is not None
+
+
+def test_matrix_projection_recovers_commit_and_fences_older_work(db_session: Session, monkeypatch: MonkeyPatch) -> None:
+    _exercise_projection_jobs(db_session, monkeypatch)
+
+
+def test_matrix_generation_and_outbox_roll_back_together(db_session: Session, monkeypatch: MonkeyPatch) -> None:
+    _enable_projection(monkeypatch)
+    company = _seed_analise_v2(db_session)
+    initial = materializar_analise_companhia(db_session, company, source="test").id
+
+    enqueue = projection.enqueue_generation
+
+    def fail_before_commit(db: Session, execution: AnaliseMaterializacaoExecucao) -> bool:
+        enqueue(db, execution)
+        raise RuntimeError("publication aborted")
+
+    monkeypatch.setattr(projection, "enqueue_generation", fail_before_commit)
+    with pytest.raises(RuntimeError, match="publication aborted"):
+        materializar_analise_companhia(db_session, company, source="test")
+    job = db_session.get(MatrixProjectionJob, projection.scope_key(9512, "consolidated"))
+    assert job is not None and job.generation == initial
+    statuses = db_session.scalars(select(AnaliseMaterializacaoExecucao.status)).all()
+    assert sorted(statuses) == ["failed", "success"]
+
+
+def test_matrix_projection_dispatch_respects_pause_and_recovers_a_lost_batch(
+    db_session: Session, monkeypatch: MonkeyPatch,
+) -> None:
+    _enable_projection(monkeypatch)
+    monkeypatch.setattr(projection_worker, "signal_projection_dispatch", lambda: None)
+    monkeypatch.setattr(
+        projection_worker, "SessionLocal",
+        sessionmaker(bind=db_session.get_bind(), autoflush=False, expire_on_commit=False),
+    )
+    company = _seed_analise_v2(db_session)
+    materializar_analise_companhia(db_session, company, source="test")
+    control = db_session.get(AnaliseMaterializacaoControle, 1)
+    if control is None:
+        control = AnaliseMaterializacaoControle(id=1, mode="paused")
+        db_session.add(control)
+    control.mode = "paused"
+    db_session.commit()
+    delivered: list[str] = []
+
+    def send(*, args: tuple[str], expires: int, retry: bool) -> None:
+        assert expires > 0 and not retry
+        delivered.append(args[0])
+
+    projection_worker.dispatch_batch(send)
+    assert delivered == []
+    control.mode = "auto"
+    db_session.commit()
+    projection_worker.dispatch_batch(send)
+    assert len(delivered) == 1
+    key = projection.scope_key(9512, "consolidated")
+    job = db_session.get(MatrixProjectionJob, key, populate_existing=True)
+    assert job is not None
+    job.leased_until = datetime.now(UTC) - timedelta(seconds=1)
+    db_session.commit()
+    projection_worker.dispatch_batch(send)
+    assert len(delivered) == 2 and delivered[0] != delivered[1]
+    projection_worker.run_batch(uuid.UUID(delivered[0]))
+    assert db_session.scalars(select(MatrixProjection)).all() == []
+    db_session.rollback()
+    projection_worker.run_batch(uuid.UUID(delivered[1]))
+    assert len(db_session.scalars(select(MatrixProjection)).all()) == 2
+
+
+def test_matrix_projection_postgres(monkeypatch: MonkeyPatch) -> None:
+    url = os.getenv("MATRIX_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("MATRIX_TEST_POSTGRES_URL must point to an isolated test database")
+    engine = create_engine(url)
+    schema = f"matrix_test_{uuid.uuid4().hex}"
+    test_engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    try:
+        with engine.begin() as connection:
+            connection.execute(CreateSchema(schema))
+        Base.metadata.create_all(test_engine)
+        with Session(test_engine, autoflush=False, expire_on_commit=False) as db:
+            _exercise_projection_jobs(db, monkeypatch)
+    finally:
+        test_engine.dispose()
+        with engine.begin() as connection:
+            connection.execute(DropSchema(schema, cascade=True, if_exists=True))
+        engine.dispose()
+
+
+def test_matrix_projection_http_parity_and_conditional_reads(
+    client: TestClient, db_session: Session, monkeypatch: MonkeyPatch,
+) -> None:
+    _enable_projection(monkeypatch)
+    company = _seed_analise_v2(db_session)
+    today = datetime.now(projection.SAO_PAULO).date()
+    path = "/analise/companhias/9512/series/matriz"
+    params = {"as_of": today.isoformat()}
+    monkeypatch.setattr(matrix_api._cache, "get", lambda *_: None)
+    monkeypatch.setattr(matrix_api._cache, "set", lambda *_: False)
+    monkeypatch.setattr(matrix_api._cache, "acquire_lock", lambda *_: None)
+    execution = materializar_analise_companhia(db_session, company, source="test")
+    original = client.get(path, params=params)
+    assert original.headers["X-Analise-Source"] == "canonical"
+    token = projection.claim_batch(db_session, datetime.now(UTC))
+    assert token is not None
+    db_session.commit()
+    key = projection.scope_key(9512, "consolidated")
+    assert projection.build_and_publish(db_session, key, token, execution.id, today) == "published"
+    db_session.commit()
+
+    bind = db_session.get_bind()
+    statements: list[str] = []
+
+    def record_sql(*args: object) -> None:
+        statements.append(str(args[2]))
+
+    event.listen(bind, "before_cursor_execute", record_sql)
+    try:
+        projected = client.get(path, params=params)
+        assert projected.json() == original.json()
+        assert projected.headers["X-Analise-Source"] == "db_projection"
+        assert projected.headers["ETag"] == original.headers["ETag"]
+        assert not any("analise_fato_revisions" in query for query in statements)
+        statements.clear()
+        conditional = client.get(path, params=params, headers={"If-None-Match": projected.headers["ETag"]})
+        assert conditional.status_code == 304 and not conditional.content
+        assert not any("analise_matriz_projecoes.payload" in query for query in statements)
+        historical = client.get(path, params={"as_of": "2026-03-05"})
+        assert historical.headers["X-Analise-Source"] == "canonical"
+    finally:
+        event.remove(bind, "before_cursor_execute", record_sql)
 
 
 def test_analise_series_incremental_materialization_preserves_canonical_equivalence(client: TestClient, db_session: Session) -> None:

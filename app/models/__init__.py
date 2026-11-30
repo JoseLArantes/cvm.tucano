@@ -9,6 +9,7 @@ from app.models.analise import (
     AnaliseMaterializacaoExecucao,
     AnaliseMaterializacaoReconciliacao,
 )
+from app.models.analise_matriz import MatrixProjection, MatrixProjectionJob
 from app.models.cgvn import CgvnDocumento, CgvnPratica
 from app.models.companhia import Companhia
 from app.models.fca import (
@@ -117,6 +118,8 @@ from app.updates.models import (
 )
 
 __all__ = [
+    "MatrixProjection",
+    "MatrixProjectionJob",
     "ReferenciaIsin",
     "AnaliseContextoRevision",
     "AnaliseFatoRevision",

@@ -42,6 +42,7 @@ For ingestion internals, also read `app/services/ingestion/CONTEXT.md`.
 
 - Materialization exists to avoid expensive per-request recomputation.
 - The default Fundamentalist Read Model is prewarmed after successful canonical materialization. Other exact canonical contexts may be persisted on first read.
+- The Matrix Projection stores the ready-to-serve annual and quarterly matrix for the current informational cutoff. Canonical publication records its pending work in the same transaction. The control and materialization queues publish it under the existing admission gate.
 - Version delivery caches by the complete analysis context, calculation version, and canonical materialization generation.
 - Redis failure must degrade to the persisted read model or service compilation without changing the public response payload.
 - Use `analise_materializacao` for chunks and individual materialization work, and `analise_materializacao_control` for campaign orchestration and recovery/reconciliation sweeps.

@@ -64,6 +64,8 @@ celery_app.conf.task_routes = {
     "app.worker.tasks.materializar_analise_companhia_task": {"queue": settings.analise_materializacao_queue_name},
     "app.worker.tasks.materializar_analise_campanha_task": {"queue": settings.analise_materializacao_control_queue_name},
     "app.worker.tasks.materializar_analise_chunk_task": {"queue": settings.analise_materializacao_queue_name},
+    "app.worker.tasks.dispatch_matrix_projections_task": {"queue": settings.analise_materializacao_control_queue_name},
+    "app.worker.tasks.build_matrix_projection_batch_task": {"queue": settings.analise_materializacao_queue_name},
     "app.worker.tasks.despachar_materializacao_pendente_task": {"queue": settings.analise_materializacao_control_queue_name},
     "app.worker.tasks.reconciliar_materializacao_stale_task": {"queue": settings.analise_materializacao_control_queue_name},
     "app.worker.tasks.recuperar_materializacao_pendente_task": {"queue": settings.analise_materializacao_control_queue_name},

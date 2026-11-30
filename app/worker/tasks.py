@@ -264,6 +264,7 @@ def _iniciar_reserva(queue_item_id: str, token: str) -> bool:
 
 
 def _concluir_reserva(queue_item_id: str, token: str) -> None:
+    from app.services.analise_matriz_projection import signal_projection_dispatch
     from app.services.ingestion.queue import concluir_item
 
     db = SessionLocal()
@@ -272,10 +273,12 @@ def _concluir_reserva(queue_item_id: str, token: str) -> None:
         db.commit()
     finally:
         db.close()
+    signal_projection_dispatch()
     despachar_fila_ingestao_task.delay()
 
 
 def _liberar_reserva(queue_item_id: str, token: str, error: str, *, retryable: bool = True) -> None:
+    from app.services.analise_matriz_projection import signal_projection_dispatch
     from app.services.ingestion.queue import liberar_para_retentativa
 
     db = SessionLocal()
@@ -290,6 +293,7 @@ def _liberar_reserva(queue_item_id: str, token: str, error: str, *, retryable: b
         db.commit()
     finally:
         db.close()
+    signal_projection_dispatch()
     despachar_fila_ingestao_task.delay()
 
 
@@ -1058,6 +1062,10 @@ def reconciliar_materializacao_stale_task(self: Any, campanha_id: str | None = N
                 campanha_afetada,
                 countdown=0,
             )
+        if campanha_id is None and _settings.analise_matriz_projection_write_enabled:
+            from app.worker.matrix_projection import dispatch_batch
+
+            dispatch_batch(build_matrix_projection_batch_task.apply_async)
         return {
             "status": "recovered" if resultado.recovered_chunks > 0 else "noop",
             "recovered_chunks": resultado.recovered_chunks,
@@ -1067,6 +1075,23 @@ def reconciliar_materializacao_stale_task(self: Any, campanha_id: str | None = N
         }
     finally:
         db.close()
+
+
+@celery_app.task(name="app.worker.tasks.dispatch_matrix_projections_task", ignore_result=True)  # type: ignore[untyped-decorator]
+def dispatch_matrix_projections_task() -> None:
+    from app.worker.matrix_projection import dispatch_batch
+
+    dispatch_batch(build_matrix_projection_batch_task.apply_async)
+
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    name="app.worker.tasks.build_matrix_projection_batch_task", ignore_result=True,
+    soft_time_limit=120, time_limit=150,
+)
+def build_matrix_projection_batch_task(token: str) -> None:
+    from app.worker.matrix_projection import run_batch
+
+    run_batch(uuid.UUID(token))
 
 
 @celery_app.task(bind=True, name="app.worker.tasks.recuperar_materializacao_pendente_task", **_RETRY_KWARGS)  # type: ignore[untyped-decorator]
