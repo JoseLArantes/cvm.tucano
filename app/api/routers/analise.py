@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from sqlalchemy import case, func, select
 
+from app.api.analise_matriz import serve_matrix
 from app.api.auth import (
     AutenticacaoApi,
     autenticar_requisicao,
@@ -131,6 +132,7 @@ from app.services.analise_materializacao_operacional import (
     build_materialization_operational_snapshot,
     reconcile_materialization_execution,
 )
+from app.services.analise_matriz import MatrixResponse
 from app.services.normalizacao import normalizar_cnpj
 from app.services.obrigacoes_contratuais import (
     ConflitoRevisaoContratualError,
@@ -2011,6 +2013,33 @@ def obter_analise_series(
         as_of=date.fromisoformat(as_of) if as_of else None,
         horizonte_anos=horizonte_anos,
     )
+
+
+@router.get(
+    "/companhias/{codigo_cvm}/series/matriz",
+    response_model=MatrixResponse,
+    summary="Matriz de séries contábeis canônicas",
+    description=(
+        "Entrega até 10 exercícios ou 12 trimestres isolados, com valores decimais, referências e resumos. "
+        "O corte informacional é obrigatório. Recortes sem materialização retornam `not_materialized`. "
+        "Respostas canônicas aceitam `If-None-Match` para revalidação."
+    ),
+    responses={
+        200: {"headers": {"ETag": {"schema": {"type": "string"}, "description": "Validador do resultado canônico."}}},
+        304: {"description": "Representação canônica inalterada."},
+        503: {"description": "Leitura temporariamente indisponível."},
+    },
+    operation_id="obterMatrizFundamentalista",
+)
+def obter_matriz_fundamentalista(
+    codigo_cvm: int, request: Request, db: DbSession,
+    as_of: Annotated[date, Query(description="Corte informacional em formato AAAA-MM-DD.")],
+    periodicidade: AnalisePeriodicidade = "annual",
+    escopo: AnaliseEscopo = "consolidated",
+) -> Response:
+    if as_of < date(1900, 1, 1) or as_of > datetime.now(ZoneInfo("America/Sao_Paulo")).date():
+        raise HTTPException(status_code=422, detail="Informe um corte informacional válido.")
+    return serve_matrix(request, db, codigo_cvm, periodicidade, escopo, as_of)
 
 
 @router.get(

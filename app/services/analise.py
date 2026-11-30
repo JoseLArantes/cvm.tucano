@@ -2444,6 +2444,7 @@ def _series_from_canonical(
     base_periodo: AnaliseBasePeriodo,
     scope: AnaliseEscopo,
     as_of: date | None,
+    period_ids: Sequence[str] | None = None,
 ) -> AnaliseSeriesResposta | None:
     context_pair = _context_revision_for_as_of(db, companhia, scope, as_of)
     if context_pair is None:
@@ -2468,6 +2469,8 @@ def _series_from_canonical(
             AnaliseFatoRevision.known_from <= as_of,
             or_(AnaliseFatoRevision.known_to.is_(None), AnaliseFatoRevision.known_to > as_of),
         )
+    if period_ids is not None:
+        stmt = stmt.where(AnaliseFatoRevision.period_id.in_(period_ids))
     revisions = db.scalars(stmt.order_by(AnaliseFatoRevision.fiscal_year, AnaliseFatoRevision.quarter, AnaliseFatoRevision.metric_id)).all()
     if not revisions:
         return None

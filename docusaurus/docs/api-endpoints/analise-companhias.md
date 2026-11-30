@@ -25,6 +25,7 @@ Ao contrario de materializacao e monitoramento operacional, os endpoints abaixo 
 | `GET` | `/analise/companhias/{codigo_cvm}` | Manifesto analitico da companhia |
 | `GET` | `/analise/companhias/{codigo_cvm}/coverage` | Matriz de cobertura entre dado bruto, contexto canonico e series |
 | `GET` | `/analise/companhias/{codigo_cvm}/series` | Series normalizadas por metrica e periodo |
+| `GET` | `/analise/companhias/{codigo_cvm}/series/matriz` | Matriz compacta com séries canônicas, comparações e evidências |
 | `GET` | `/analise/companhias/{codigo_cvm}/series/diagnostico` | Diagnostico de lacunas das series |
 | `GET` | `/analise/companhias/{codigo_cvm}/comparacoes` | Comparacoes prontas sobre as series |
 | `GET` | `/analise/companhias/{codigo_cvm}/qualidade` | Diagnostico de qualidade analitica |

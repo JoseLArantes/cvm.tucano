@@ -5,6 +5,8 @@ import time
 from typing import Any, cast
 
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from app.core.config import get_settings
 
@@ -12,8 +14,10 @@ logger = logging.getLogger(__name__)
 
 
 class RedisCache:
-    def __init__(self) -> None:
+    def __init__(self, *, timeout: float = 2.0, retry_count: int | None = None) -> None:
         self._client: redis.Redis | None = None
+        self._timeout = timeout
+        self._retry_count = retry_count
 
     @property
     def client(self) -> redis.Redis:
@@ -23,8 +27,9 @@ class RedisCache:
             self._client = redis.Redis.from_url(
                 settings.redis_url,
                 decode_responses=True,
-                socket_timeout=2.0,
-                socket_connect_timeout=2.0,
+                socket_timeout=self._timeout,
+                socket_connect_timeout=self._timeout,
+                **({"retry": Retry(NoBackoff(), self._retry_count)} if self._retry_count is not None else {}),
             )
         return self._client
 

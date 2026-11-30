@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from app.api import analise_matriz as matrix_api
 from app.api.routers import analise as analise_router
 from app.core.config import get_settings
 from app.models.analise import (
@@ -1101,6 +1102,51 @@ def test_analise_series_as_of_uses_canonical_timeline(client: TestClient, db_ses
     fy2025 = next(obs for obs in payload["observacoes"] if obs["metric_id"] == "receita_liquida" and obs["period_id"] == "FY2025")
     assert fy2025["value"] == "490829000000"
     assert fy2025["version"] == 1
+
+
+def test_matrix_uses_canonical_series_and_revalidates_cached_generation(
+    client: TestClient, db_session: Session, monkeypatch: MonkeyPatch
+) -> None:
+    cia = _seed_analise_v2(db_session)
+    path = "/analise/companhias/9512/series/matriz"
+    params = {"as_of": "2026-03-05"}
+    assert client.get(path, params=params).json()["status"] == "not_materialized"
+    execution = materializar_analise_companhia(db_session, cia, scope="consolidated", source="test")
+    cached: dict[str, str] = {}
+
+    def save(key: str, value: str, ttl: int) -> bool:
+        assert ttl == 1800
+        cached[key] = value
+        return True
+
+    monkeypatch.setattr(matrix_api._cache, "get", cached.get)
+    monkeypatch.setattr(matrix_api._cache, "set", save)
+    monkeypatch.setattr(matrix_api._cache, "acquire_lock", lambda *_: "owner")
+    monkeypatch.setattr(matrix_api._cache, "release_lock", lambda *_: None)
+    initial = client.get(path, params=params)
+    assert initial.status_code == 200
+    payload = initial.json()
+    assert payload["generation"] == str(execution.id)
+    row = next(row for row in payload["rows"] if row["period_id"] == "FY2025")
+    assert row["cells"]["receita_liquida"]["value"] == "490829000000"
+    assert row["cells"]["receita_liquida"]["evidence"][0]["version"] == 1
+    assert payload["averages"]["full"]["receita_liquida"]["count"] >= 1
+    newer = client.get(path, params={"as_of": "2026-04-01"})
+    assert newer.json()["rows"][0]["cells"]["receita_liquida"]["value"] == "497549000000"
+    assert newer.headers["etag"] != initial.headers["etag"]
+    assert client.get(path, params={**params, "escopo": "individual"}).json()["status"] == "not_materialized"
+    new_generation = materializar_analise_companhia(db_session, cia, scope="consolidated", source="test")
+    assert client.get(path, params=params, headers={"If-None-Match": initial.headers["etag"]}).json()["generation"] == str(new_generation.id)
+    latest = client.get(path, params=params)
+
+    def unexpected_build(*args: object) -> None:
+        raise AssertionError("Redis hits must not rebuild the matrix")
+
+    monkeypatch.setattr(matrix_api, "build_canonical_matrix", unexpected_build)
+    conditional = client.get(path, params=params, headers={"If-None-Match": latest.headers["etag"]})
+    assert conditional.status_code == 304
+    assert conditional.content == b""
+    assert conditional.headers["x-analise-source"] == "redis_cache"
 
 
 def test_analise_series_incremental_materialization_preserves_canonical_equivalence(client: TestClient, db_session: Session) -> None:
