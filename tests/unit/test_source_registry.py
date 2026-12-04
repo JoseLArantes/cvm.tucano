@@ -1,4 +1,15 @@
+from collections.abc import Callable
+from datetime import date
+from typing import Any
+
+import pytest
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.models.ingestion import IngestionRun
 from app.services.financeiro_mapas import arquivos_demonstracao
+from app.services.ingestion import cadastro, cgvn, fca, fii, financeiro, fre, ipe, isin, vlmo
+from app.services.ingestion.history import HistoryWriter
 from app.services.ingestion.source_registry import (
     dataset_por_member_name,
     dataset_por_row_kind,
@@ -9,6 +20,70 @@ from app.services.ingestion.source_registry import (
     obter_fonte,
     politica_historico_para_captura,
 )
+
+
+def _history_key_adapter(
+    source: str,
+    row_kind: str,
+) -> Callable[[dict[str, Any]], dict[str, Any] | None] | None:
+    if source == "cadastro" and row_kind == "cadastro_registro_cvm":
+        return cadastro._cadastro_history_key
+    if source in {"dfp", "itr"}:
+        return financeiro._financeiro_history_key_fn(row_kind)
+    if source == "fre" and row_kind == "fre_documento":
+        return fre._fre_document_history_natural_key
+    if source == "fca" and row_kind == "fca_documento":
+        return fca._fca_document_history_key
+    if source == "ipe" and row_kind == "ipe_documento":
+        return ipe._ipe_history_key
+    if source == "vlmo" and row_kind == "vlmo_documento":
+        return vlmo._vlmo_document_history_key
+    if source == "cgvn" and row_kind == "cgvn_documento":
+        return cgvn._cgvn_document_history_key
+    if source == "cgvn" and row_kind == "cgvn_pratica":
+        return cgvn._cgvn_practice_history_key
+    if source == "fii" and row_kind.startswith("fii_"):
+        return fii._fii_history_key
+    if source == "isin" and row_kind == "isin_emissor":
+        return isin._isin_emissor_history_key
+    if source == "isin" and row_kind == "isin_referencia":
+        return isin._isin_reference_history_key
+    return None
+
+
+def _history_catalog_fixture(source: str, dataset: str, key_fields: tuple[str, ...]) -> dict[str, Any]:
+    fixture: dict[str, Any] = {field: f"{dataset}-{field}" for field in key_fields}
+    fixture.update(
+        {
+            "dataset_fixture": dataset,
+            "fonte_cadastro": "cad_cia_aberta" if dataset == "cadastro_aberta" else "cad_cia_estrangeira",
+            "codigo_cvm": 25224,
+            "cnpj_companhia": "12345678000199",
+            "cnpj_companhia_origem": "12345678000199",
+            "cnpj": "12345678000199",
+            "tipo_formulario": source.upper() if source in {"dfp", "itr"} else "DFP",
+            "tipo_demonstracao": "DRE",
+            "escopo_demonstracao": "CON",
+            "grupo_demonstracao": "DF Consolidado",
+            "ordem_exercicio": "ULTIMO",
+            "data_referencia": date(2025, 12, 31),
+            "data_inicio_exercicio": date(2025, 1, 1),
+            "data_fim_exercicio": date(2025, 12, 31),
+            "versao": 1,
+            "id_documento": 42,
+            "id_item": 7,
+            "codigo_conta": "1.01",
+            "coluna_df": "",
+            "tipo_relatorio_auditor": "independente",
+            "tipo_parecer_declaracao": "parecer",
+            "numero_item_parecer_declaracao": "1",
+            "codigo_isin": "BRTEST000001",
+            "codigo_emissor": "TEST",
+            "protocolo_entrega": "PROTOCOLO-1",
+            "tipo": "AGE",
+        }
+    )
+    return fixture
 
 
 def test_registry_contains_expected_sources_and_order() -> None:
@@ -349,3 +424,101 @@ def test_unknown_runtime_member_gets_a_safe_explicit_fallback_policy() -> None:
     )
     assert raw_policy.estrategia_identidade == "content_hash_multiset"
     assert raw_policy.projecao_valores == "raw_csv_cells"
+
+
+def test_unmapped_catalog_datasets_declare_the_same_raw_csv_contract_used_at_runtime() -> None:
+    registrations = [item for item in listar_politicas_historico() if item.row_kind == "raw_csv"]
+    assert registrations
+
+    for registration in registrations:
+        year = 2025 if "{ano}" in registration.member_name_template else None
+        member_name = (
+            registration.member_name_template.format(ano=year)
+            if year is not None
+            else registration.member_name_template
+        )
+        runtime_policy = politica_historico_para_captura(
+            fonte=registration.fonte,
+            row_kind="raw_csv",
+            member_name=member_name,
+            ano=year,
+            dataset=registration.dataset,
+        )
+        assert registration.politica == runtime_policy, (
+            f"raw_csv contract mismatch for {registration.fonte}/{registration.dataset}"
+        )
+
+
+def test_history_fixture_matrix_exercises_every_catalog_dataset_policy(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registrations = listar_politicas_historico()
+    monkeypatch.setattr(
+        get_settings(),
+        "ingestion_history_enabled_sources",
+        "cadastro,isin,dfp,itr,fre,fca,ipe,vlmo,cgvn,fii",
+    )
+    observed_strategies: set[str] = set()
+    observed_coverage: set[str] = set()
+
+    for registration in registrations:
+        policy = registration.politica
+        natural_key_fn = _history_key_adapter(registration.fonte, registration.row_kind)
+        expects_key = policy.estrategia_identidade != "content_hash_multiset"
+        assert (natural_key_fn is not None) == expects_key, (
+            f"fixture adapter mismatch for {registration.fonte}/{registration.dataset}/"
+            f"{registration.row_kind}: {policy.estrategia_identidade}"
+        )
+        observed_strategies.add(policy.estrategia_identidade)
+        observed_coverage.add(policy.evidencia_cobertura_completa)
+
+        year = 2025 if "{ano}" in registration.member_name_template else None
+        member_name = (
+            registration.member_name_template.format(ano=year)
+            if year is not None
+            else registration.member_name_template
+        )
+        run = IngestionRun(
+            tipo_fonte=registration.fonte,
+            ano=year,
+            status="running",
+            phase="capture",
+        )
+        db_session.add(run)
+        db_session.flush()
+        fixture = _history_catalog_fixture(registration.fonte, registration.dataset, policy.campos_chave)
+
+        with HistoryWriter(
+            db_session,
+            run=run,
+            member_name=member_name,
+            row_kind=registration.row_kind,
+            dataset=registration.dataset,
+            source_sha256="a" * 64,
+            contract_version=policy.versao_contrato,
+            logical_file=member_name,
+            natural_key_fn=natural_key_fn,
+        ) as writer:
+            assert writer.politica_historico == policy
+            if policy.estrategia_identidade == "natural_key_or_content_hash_multiset":
+                assert natural_key_fn is not None
+                assert natural_key_fn(fixture) is not None
+                assert natural_key_fn({**fixture, "protocolo_entrega": None}) is None
+                assert writer.write_rows([fixture, {**fixture, "protocolo_entrega": None}]) == 2
+                identity_count = writer._connection.execute(
+                    "SELECT COUNT(DISTINCT identity_hash) FROM rows"
+                ).fetchone()[0]
+                assert identity_count == 2
+            else:
+                assert writer.write_rows([fixture, fixture]) == 2
+                occurrence_count = writer._connection.execute("SELECT COUNT(*) FROM rows").fetchone()[0]
+                assert occurrence_count == 2
+            assert writer.identity_strategy == policy.estrategia_identidade
+
+    assert observed_strategies == {
+        "natural_key",
+        "content_hash_multiset",
+        "natural_key_or_content_hash_multiset",
+    }
+    assert observed_coverage == {"all_source_rows_valid", "all_source_rows_decoded"}

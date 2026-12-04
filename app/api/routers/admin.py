@@ -3269,12 +3269,11 @@ def _history_key_filter(value: str | None) -> dict[str, Any] | None:
 
 
 def _raise_history_http_error(exc: Exception) -> NoReturn:
-    if isinstance(exc, (OSError, EOFError)):
-        raise HTTPException(status_code=503, detail="artifact_store_indisponivel") from exc
-
     code = str(exc)
     if "checksum" in code.lower() or isinstance(exc, json.JSONDecodeError):
         raise HTTPException(status_code=503, detail="artifact_historico_invalido") from exc
+    if isinstance(exc, (OSError, EOFError)):
+        raise HTTPException(status_code=503, detail="artifact_store_indisponivel") from exc
     if code in {
         "base_historica_ausente",
         "versoes_incompativeis",
@@ -3386,6 +3385,7 @@ def detalhar_pacote_historico_ingestion(
         404: {"description": "Manifesto alvo ou base inexistente."},
         409: {"description": "Base ausente/incompativel ou cobertura insuficiente para inferir retiradas."},
         422: {"description": "Filtro ou cursor invalido."},
+        503: {"description": "Erro de armazenamento: `detail=artifact_store_indisponivel` para falha temporaria ou `artifact_historico_invalido` para manifesto/camada ausente, corrompido ou com checksum invalido."},
     },
     operation_id="listarAlteracoesEstruturaisPacoteHistoricoIngestionAdmin",
 )
@@ -3626,7 +3626,7 @@ def detalhar_versao_historica_ingestion(
         404: {"description": "Versao historica nao encontrada."},
         409: {"description": "Versao nao possui valores consultaveis para o escopo solicitado."},
         422: {"description": "Filtro de chave, membro ou cursor invalido."},
-        503: {"description": "Artifact Store temporariamente indisponivel."},
+        503: {"description": "Erro de armazenamento: `detail=artifact_store_indisponivel` para falha temporaria ou `artifact_historico_invalido` para manifesto/camada ausente, corrompido ou com checksum invalido."},
     },
     operation_id="listarRegistrosVersaoHistoricaIngestionAdmin",
 )
@@ -3698,7 +3698,7 @@ def listar_registros_versao_historica_ingestion(
         404: {"description": "Versao historica nao encontrada."},
         409: {"description": "A versao nao tem base compativel ou cobertura suficiente para inferir a comparacao."},
         422: {"description": "Versao base, membro, tipo de mudanca ou cursor invalido."},
-        503: {"description": "Artifact Store temporariamente indisponivel."},
+        503: {"description": "Erro de armazenamento: `detail=artifact_store_indisponivel` para falha temporaria ou `artifact_historico_invalido` para manifesto/camada ausente, corrompido ou com checksum invalido."},
     },
     operation_id="listarAlteracoesVersaoHistoricaIngestionAdmin",
 )

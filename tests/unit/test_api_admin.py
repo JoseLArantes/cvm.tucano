@@ -760,6 +760,94 @@ def test_ingestion_history_openapi_and_error_mapping(
     assert response.status_code == 503
     assert response.json()["detail"] == "artifact_store_indisponivel"
 
+    def invalid_artifact_checksum(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("history_artifact_checksum_invalid_or_missing")
+
+    monkeypatch.setattr(history, "iter_history_changes", invalid_artifact_checksum)
+    response = client.get(f"/ingestion/historico/versoes/{version_id}/alteracoes")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "artifact_historico_invalido"
+
+    def invalid_cursor(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("cursor_historico_invalido")
+
+    monkeypatch.setattr(history, "iter_history_changes", invalid_cursor)
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/alteracoes",
+        params={"cursor": "malformed"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "cursor_historico_invalido"
+
+    def incompatible_base(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("versoes_incompativeis")
+
+    monkeypatch.setattr(history, "iter_history_changes", incompatible_base)
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/alteracoes",
+        params={"base_version_id": str(uuid.uuid4())},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "versoes_incompativeis"
+
+    def unavailable_member_records(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("history storage offline")
+
+    monkeypatch.setattr(history, "iter_history_records", unavailable_member_records)
+    response = client.get(f"/ingestion/historico/versoes/{version_id}/registros")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "artifact_store_indisponivel"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/ingestion/historico/versoes",
+        f"/ingestion/historico/versoes/{uuid.UUID(int=1)}",
+        f"/ingestion/historico/versoes/{uuid.UUID(int=1)}/registros",
+        f"/ingestion/historico/versoes/{uuid.UUID(int=1)}/alteracoes",
+        "/ingestion/historico/pacotes",
+        f"/ingestion/historico/pacotes/{uuid.UUID(int=1)}",
+        f"/ingestion/historico/pacotes/{uuid.UUID(int=1)}/alteracoes",
+    ],
+)
+def test_ingestion_history_routes_reject_invalid_bearer_token(client: TestClient, path: str) -> None:
+    response = client.get(path, headers={"Authorization": "Bearer invalid-token"})
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token de acesso invalido."
+
+
+def test_history_package_routes_map_cursor_and_incompatible_base_errors(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ingestion import history_package_api
+
+    package_id = uuid.uuid4()
+
+    def invalid_cursor(db: Session, candidate_id: str, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("cursor_historico_invalido")
+
+    monkeypatch.setattr(history_package_api, "iter_history_package_changes", invalid_cursor)
+    response = client.get(
+        f"/ingestion/historico/pacotes/{package_id}/alteracoes",
+        params={"cursor": "malformed"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "cursor_historico_invalido"
+
+    def incompatible_base(db: Session, candidate_id: str, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("versoes_incompativeis")
+
+    monkeypatch.setattr(history_package_api, "iter_history_package_changes", incompatible_base)
+    response = client.get(
+        f"/ingestion/historico/pacotes/{package_id}/alteracoes",
+        params={"base_version_id": str(uuid.uuid4())},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "versoes_incompativeis"
+
 
 def test_ingestion_history_field_mapping_preserves_missing_vs_null() -> None:
     from app.api.routers.admin import _history_change_response

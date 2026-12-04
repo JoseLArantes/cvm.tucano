@@ -21,7 +21,11 @@ from app.models.ingestion import (
     IngestionRun,
 )
 from app.services.ingestion import history
-from app.services.ingestion.versioned_artifact_store import LocalVersionedArtifactStore, S3VersionedArtifactStore
+from app.services.ingestion.versioned_artifact_store import (
+    ArtifactStoreUnavailable,
+    LocalVersionedArtifactStore,
+    S3VersionedArtifactStore,
+)
 
 
 def _run(db_session: Session, year: int = 2025) -> IngestionRun:
@@ -109,6 +113,71 @@ def test_history_counts_rows_not_duplicate_ordinals(
         base_version_id=str(base.id),
     )
     assert {item["change_type"] for item in diff["items"]} == {"inserted", "removed", "updated"}
+
+
+@pytest.mark.parametrize(
+    ("artifact_kind", "damage", "message"),
+    [
+        ("manifest", "missing", "history_artifact_checksum_invalid_or_missing"),
+        ("manifest", "corrupted", "history_artifact_checksum_invalid_or_missing"),
+        ("partition", "missing", "history_partition_checksum_invalid_or_missing"),
+        ("partition", "corrupted", "history_partition_checksum_invalid_or_missing"),
+    ],
+)
+def test_history_reads_reject_missing_or_corrupted_artifacts(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    artifact_kind: str,
+    damage: str,
+    message: str,
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    with _writer(db_session, _run(db_session)) as writer:
+        writer.write_rows([{"id": "one", "value": "persisted"}])
+        version = _finalize(writer)
+    db_session.commit()
+
+    key = version.manifest_key
+    if artifact_kind == "partition":
+        with store.open_stream(version.manifest_key) as stream:
+            manifest = json.load(stream)
+        partition = next(iter(manifest["partitions"].values()))
+        key = partition["layers"][0]["key"]
+    artifact_path = store._path_for_key(key)
+    if damage == "missing":
+        artifact_path.unlink()
+    else:
+        artifact_path.write_bytes(artifact_path.read_bytes() + b"corruption")
+
+    with pytest.raises(OSError, match=message):
+        history.iter_history_records(db_session, str(version.id), version.membro)
+
+
+@pytest.mark.parametrize("failure", ["upload", "readback"])
+def test_artifact_publication_failure_does_not_publish_history_rows_or_head(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    class FailingS3Client:
+        def put_object(self, **_kwargs: Any) -> None:
+            if failure == "upload":
+                raise RuntimeError("simulated upload failure")
+
+        def get_object(self, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("simulated readback failure")
+
+    store = S3VersionedArtifactStore(FailingS3Client(), bucket="history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    with _writer(db_session, _run(db_session)) as writer:
+        writer.write_rows([{"id": "one", "value": "not yet published"}])
+        with pytest.raises(ArtifactStoreUnavailable):
+            writer.finalize()
+
+    assert db_session.query(IngestionHistoryVersion).count() == 0
+    assert db_session.query(IngestionHistoryHead).count() == 0
 
 
 def test_history_change_pages_are_bounded_and_continue_after_cursor(
@@ -708,6 +777,73 @@ def test_history_cursor_is_bound_to_version_member_and_filters(
             cursor=version_page["next_cursor"],
             limit=1,
         )
+
+
+def test_first_history_page_reads_only_leading_partition_and_returns_cursor(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class TrackingStore(LocalVersionedArtifactStore):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.verified_keys: list[str] = []
+
+        def verify(self, key: str, expected_sha256: str, expected_size: int | None = None) -> bool:
+            self.verified_keys.append(key)
+            return super().verify(key, expected_sha256, expected_size)
+
+    store = TrackingStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    key: Callable[[dict[str, Any]], dict[str, Any]] = _key_by_id
+    ids_by_prefix: dict[str, list[str]] = {}
+    for index in range(100_000):
+        value = f"first-page-{index}"
+        prefix = hashlib.sha256(history._canonical_json({"id": value}).encode()).hexdigest()[:2]
+        ids_by_prefix.setdefault(prefix, []).append(value)
+        if len(ids_by_prefix) >= 64 and len(ids_by_prefix[min(ids_by_prefix)]) >= 2:
+            break
+    assert len(ids_by_prefix) >= 64
+    first_prefix = min(ids_by_prefix)
+    assert len(ids_by_prefix[first_prefix]) >= 2
+    selected_ids = ids_by_prefix[first_prefix][:2] + [
+        ids_by_prefix[prefix][0] for prefix in sorted(ids_by_prefix) if prefix != first_prefix
+    ][:63]
+
+    with _writer(db_session, _run(db_session), key=key) as writer:
+        writer.write_rows([{"id": value, "value": value} for value in selected_ids])
+        version = _finalize(writer)
+    db_session.commit()
+    assert version is not None
+    with store.open_stream(version.manifest_key) as stream:
+        manifest = json.load(stream)
+    partitions = manifest["partitions"]
+    assert len(partitions) >= 64
+    leading_partition_keys = {
+        layer["key"] for layer in partitions[first_prefix]["layers"]
+    }
+
+    store.verified_keys.clear()
+    page = history.iter_history_records(db_session, str(version.id), version.membro, limit=1)
+
+    assert len(page["items"]) == 1
+    assert page["total"] == version.row_count == len(selected_ids)
+    assert page["next_cursor"] is not None
+    assert set(store.verified_keys) == {version.manifest_key, *leading_partition_keys}
+    assert not any(
+        layer["key"] in store.verified_keys
+        for prefix, partition in partitions.items()
+        if prefix != first_prefix
+        for layer in partition["layers"]
+    )
+
+    next_page = history.iter_history_records(
+        db_session,
+        str(version.id),
+        version.membro,
+        cursor=page["next_cursor"],
+        limit=1,
+    )
+    assert len(next_page["items"]) == 1
+    assert next_page["items"][0]["identity_hash"] != page["items"][0]["identity_hash"]
 
 
 def test_history_noop_when_source_is_not_enabled(

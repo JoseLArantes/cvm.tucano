@@ -109,6 +109,6 @@ curl -G 'https://cvm.tucano.beakcloud.com/ingestion/historico/versoes/<package_v
   --data-urlencode 'limit=100'
 ```
 
-Uma versão ou base inexistente retorna `404`; ausência de base, incompatibilidade de contrato ou cobertura parcial retorna `409`; parâmetros inválidos retornam `422`; falha de leitura ou checksum do Artifact Store retorna `503`.
+Uma versão ou base inexistente retorna `404`; ausência de base, incompatibilidade de contrato ou cobertura parcial retorna `409`; parâmetros inválidos retornam `422`. Uma falha temporária de acesso ao Artifact Store retorna `503` com `detail=artifact_store_indisponivel`; manifesto ou camada ausente/corrompida, ou checksum inválido, retorna `503` com `detail=artifact_historico_invalido`.
 
 `GET /ingestion/alteracoes` mantém o contrato legado de eventos de campos do domínio. Para recuperar valores completos de uma publicação ou comparar membros, use `/ingestion/historico/versoes`.

@@ -315,6 +315,8 @@ def _versao_historico_por_row_kind(row_kind: str | None, normalizador: str | Non
 
 
 def _politica_historico_dataset(*, row_kind: str | None, normalizador: str | None) -> PoliticaHistoricoDataset:
+    if row_kind is None and normalizador is None:
+        return _POLITICA_RAW_CSV
     politica = _POLITICAS_CHAVE_NATURAL_HISTORICO.get(row_kind or "")
     if politica is not None:
         return politica
