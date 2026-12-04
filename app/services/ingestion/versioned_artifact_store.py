@@ -49,27 +49,6 @@ class ArtifactStoreUnavailable(OSError):
     """Artifact storage cannot complete the requested operation."""
 
 
-def _s3_error_details(exc: Exception) -> tuple[str | None, int | None]:
-    response = getattr(exc, "response", None)
-    if not isinstance(response, dict):
-        return None, None
-    error = response.get("Error")
-    metadata = response.get("ResponseMetadata")
-    code = error.get("Code") if isinstance(error, dict) else None
-    status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
-    return (str(code) if code is not None else None, status if isinstance(status, int) else None)
-
-
-def _s3_not_found(exc: Exception) -> bool:
-    code, status = _s3_error_details(exc)
-    return status == 404 or code in {"404", "NoSuchKey", "NotFound"}
-
-
-def _s3_version_listing_unsupported(exc: Exception) -> bool:
-    code, status = _s3_error_details(exc)
-    return status == 501 or code in {"NotImplemented", "UnsupportedOperation"}
-
-
 def _iter_chunks(stream: BinaryIO | Iterable[bytes], chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
     if hasattr(stream, "read"):
         source = stream
@@ -243,6 +222,11 @@ class S3VersionedArtifactStore:
         code = error.get("Code") if isinstance(error, dict) else None
         status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
         return (str(code) if code is not None else None, status if isinstance(status, int) else None)
+
+    @staticmethod
+    def _version_listing_unsupported(exc: Exception) -> bool:
+        code, status = S3VersionedArtifactStore._s3_error_details(exc)
+        return status == 501 or code in {"NotImplemented", "UnsupportedOperation"}
 
     def _reuse_existing_object(
         self,
@@ -423,7 +407,7 @@ class S3VersionedArtifactStore:
                     if (
                         key_marker is None
                         and version_id_marker is None
-                        and _s3_version_listing_unsupported(exc)
+                        and self._version_listing_unsupported(exc)
                     ):
                         version_listing_unsupported = True
                         break
@@ -503,7 +487,8 @@ class S3VersionedArtifactStore:
         try:
             self.client.head_object(Bucket=self.bucket, Key=key)
         except Exception as exc:
-            if _s3_not_found(exc):
+            code, status = self._s3_error_details(exc)
+            if status == 404 or code in {"404", "NoSuchKey", "NotFound"}:
                 return
             raise ArtifactStoreUnavailable("history_s3_delete_verification_failed") from exc
         raise ArtifactStoreUnavailable("history_s3_delete_verification_failed")
