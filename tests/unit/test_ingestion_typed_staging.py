@@ -2,7 +2,7 @@ import json
 import tempfile
 import uuid
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -26,6 +26,7 @@ from app.models.ingestion import (
     IngestionRun,
 )
 from app.models.sincronizacao import ExecucaoSincronizacao
+from app.services.ingestion.change_tracking import reconcile_promoted_rows
 from app.services.ingestion.financeiro import (
     _filtrar_payload_promocao_por_modelo,
     _promote_financeiro_member_from_stage,
@@ -707,3 +708,251 @@ def test_copy_financeiro_stage_rows_postgres_serializes_dict() -> None:
 
     conta_fixa_idx = _STAGE_COLUMNS.index("conta_fixa")
     assert written_row[conta_fixa_idx] is True
+
+
+def test_financeiro_reconcile_uses_scoped_typed_stage_hashes_without_loading_hash_sets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    session = _session()
+    try:
+        monkeypatch.setattr(get_settings(), "storage_dir", str(tmp_path))
+        run = IngestionRun(
+            id=uuid.uuid4(),
+            tipo_fonte="dfp",
+            ano=2025,
+            status="em_execucao",
+            phase="reconcile",
+            started_at=datetime.now(UTC),
+        )
+        session.add(run)
+        session.flush()
+        ingestion_file = IngestionFile(
+            id=uuid.uuid4(),
+            ingestion_run_id=run.id,
+            source_url="https://example.test/dfp.zip",
+            source_filename="dfp_cia_aberta_2025.zip",
+            content_sha256="zip-hash",
+            content_length_bytes=10,
+            is_zip=True,
+            already_seen_success=False,
+        )
+        session.add(ingestion_file)
+        session.flush()
+        member = IngestionFileMember(
+            id=uuid.uuid4(),
+            ingestion_file_id=ingestion_file.id,
+            member_name="dfp_cia_aberta_2025.csv",
+            member_sha256="member-hash",
+            member_size_bytes=100,
+            encoding="utf-8",
+            delimiter=";",
+            header=["ID_DOC"],
+            row_count=1,
+            schema_status="ok",
+        )
+        session.add(member)
+        session.flush()
+
+        artifact_writer = NormalizedArtifactWriter(
+            run_id=str(run.id),
+            member_id=str(member.id),
+            member_name=member.member_name,
+            row_kind="dfp_documento",
+        )
+        artifact_writer.write_row(
+            {
+                "row_kind": "dfp_documento",
+                "arquivo_origem": member.member_name,
+                "ano_origem": 2025,
+                "linha_origem": 2,
+                "normalized_hash": "normalized-value-hash",
+                "hash_origem": "promoted-value-hash",
+            }
+        )
+        artifact = artifact_writer.close()
+        load_financeiro_artifact_to_stage(
+            session,
+            ingestion_run_id=run.id,
+            ingestion_file_member_id=member.id,
+            artifact_uri=str(artifact["uri"]),
+        )
+
+        def document(
+            *,
+            document_id: int,
+            source_file: str,
+            source_year: int,
+            source_hash: str,
+            form: str = "DFP",
+        ) -> DocumentoFinanceiro:
+            return DocumentoFinanceiro(
+                tipo_formulario=form,
+                cnpj_companhia="00000000000191",
+                data_referencia=date(2025, 12, 31),
+                versao=1,
+                id_documento=document_id,
+                arquivo_origem=source_file,
+                ano_origem=source_year,
+                linha_origem=2,
+                hash_origem=source_hash,
+            )
+
+        current = document(
+            document_id=1,
+            source_file=member.member_name,
+            source_year=2025,
+            source_hash="promoted-value-hash",
+        )
+        removed = document(
+            document_id=2,
+            source_file=member.member_name,
+            source_year=2025,
+            source_hash="removed-value-hash",
+        )
+        other_file = document(
+            document_id=3,
+            source_file="dfp_cia_aberta_2024.csv",
+            source_year=2025,
+            source_hash="other-file-hash",
+        )
+        other_year = document(
+            document_id=4,
+            source_file=member.member_name,
+            source_year=2024,
+            source_hash="other-year-hash",
+        )
+        other_form = document(
+            document_id=5,
+            source_file=member.member_name,
+            source_year=2025,
+            source_hash="other-form-hash",
+            form="ITR",
+        )
+        session.add_all([current, removed, other_file, other_year, other_form])
+        session.flush()
+
+        deleted = reconcile_promoted_rows(
+            session,
+            model=DocumentoFinanceiro,
+            ingestion_run_id=run.id,
+            ingestion_file_member_id=member.id,
+            arquivo_origem=member.member_name,
+            ano_origem=2025,
+            row_kinds={"dfp_documento"},
+            normalized_artifact_uri=str(artifact["uri"]),
+            use_typed_staging=True,
+        )
+        session.flush()
+
+        assert deleted == 1
+        remaining_hashes = set(session.scalars(select(DocumentoFinanceiro.hash_origem)))
+        assert remaining_hashes == {
+            "promoted-value-hash",
+            "other-file-hash",
+            "other-year-hash",
+            "other-form-hash",
+        }
+    finally:
+        session.close()
+
+
+def test_financeiro_empty_direct_member_does_not_authorize_reconcile(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    session = _session()
+    try:
+        monkeypatch.setattr(get_settings(), "storage_dir", str(tmp_path))
+        execucao = ExecucaoSincronizacao(
+            tipo_fonte="itr",
+            ano=2026,
+            arquivo="itr_cia_aberta_2026.csv",
+            url="https://example.test/itr.csv",
+            status="em_execucao",
+        )
+        session.add(execucao)
+        session.flush()
+        run = IngestionRun(
+            id=uuid.uuid4(),
+            execucao_sincronizacao_id=execucao.id,
+            tipo_fonte="itr",
+            ano=2026,
+            status="em_execucao",
+            phase="profile",
+            started_at=datetime.now(UTC),
+        )
+        session.add(run)
+        session.flush()
+        ingestion_file = IngestionFile(
+            id=uuid.uuid4(),
+            ingestion_run_id=run.id,
+            source_url="https://example.test/itr.zip",
+            source_filename="itr_cia_aberta_2026.zip",
+            content_sha256="zip-hash",
+            content_length_bytes=10,
+            is_zip=True,
+            already_seen_success=False,
+        )
+        session.add(ingestion_file)
+        previous = DocumentoFinanceiro(
+            tipo_formulario="ITR",
+            cnpj_companhia="00000000000191",
+            data_referencia=date(2026, 3, 31),
+            versao=1,
+            id_documento=999,
+            arquivo_origem="itr_cia_aberta_2026.csv",
+            ano_origem=2026,
+            linha_origem=2,
+            hash_origem="previous-hash",
+        )
+        session.add(previous)
+        session.flush()
+
+        member_path = tmp_path / "itr_cia_aberta_2026.csv"
+        member_path.write_text(
+            "CNPJ_CIA;CD_CVM;DT_REFER;VERSAO;DENOM_CIA;CATEG_DOC;ID_DOC;DT_RECEB;LINK_DOC\n",
+            encoding="utf-8",
+        )
+        reconcile_spy = MagicMock(return_value=1)
+        monkeypatch.setattr("app.services.ingestion.financeiro.reconcile_promoted_rows", reconcile_spy)
+
+        process_financeiro_member_direct_from_disk(
+            session,
+            execucao=execucao,
+            run=run,
+            ingestion_file=ingestion_file,
+            file_path=str(member_path),
+            member_name=member_path.name,
+            row_kind="itr_documento",
+            member_sha256="empty-member-hash",
+            member_size_bytes=member_path.stat().st_size,
+            encoding="utf-8",
+            delimiter=";",
+            reconcile_required=True,
+            prefixo="itr",
+            tipo_formulario="ITR",
+            ano=2026,
+            promote_enabled=True,
+            contadores={"lidas": 0, "inseridos": 0, "atualizados": 0, "inalterados": 0, "rejeitados": 0},
+            quality_counters={
+                "reason_counts": Counter(),
+                "resolver_methods": Counter(),
+                "top_quarantine_files": Counter(),
+                "provisional_company_count": 0,
+            },
+            seen_by_row_kind={},
+            header_map={},
+            chunk_size=100,
+        )
+
+        reconcile_spy.assert_not_called()
+        version = session.scalar(
+            select(IngestionHistoryVersion).where(IngestionHistoryVersion.ingestion_run_id == run.id)
+        )
+        assert version is not None
+        assert version.coverage_status == "partial"
+        assert version.coverage_message == "Arquivo vazio nao comprova cobertura completa deste membro."
+        assert session.scalar(select(DocumentoFinanceiro).where(DocumentoFinanceiro.id_documento == 999)) is not None
+    finally:
+        session.close()

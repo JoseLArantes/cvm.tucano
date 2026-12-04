@@ -40,10 +40,10 @@ from app.services.ingestion.source_registry import dataset_por_member_name
 
 ARQUIVO_CADASTRO_ABERTA = "cad_cia_aberta.csv"
 ARQUIVO_CADASTRO_ESTRANGEIRA = "cad_cia_estrang.csv"
+ARQUIVO_LOGICO_CADASTRO = f"{ARQUIVO_CADASTRO_ABERTA}+{ARQUIVO_CADASTRO_ESTRANGEIRA}"
 FONTE_CADASTRO_ABERTA = "cad_cia_aberta"
 FONTE_CADASTRO_ESTRANGEIRA = "cad_cia_estrang"
 _logger = logging.getLogger(__name__)
-_HISTORY_BATCH_SIZE = 1000
 _HISTORY_METADATA_FIELDS = {
     "linha_origem", "arquivo_origem", "ano_origem", "hash_origem", "hash_sem_mercado",
     "row_fingerprint", "companhia_id",
@@ -51,7 +51,10 @@ _HISTORY_METADATA_FIELDS = {
 
 
 def _cadastro_history_values(row: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
+    values = {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
+    values["cnpj_companhia_origem"] = row.get("cnpj_companhia_origem", row.get("cnpj_companhia"))
+    values.pop("tipo_mercado", None)
+    return values
 
 
 def _cadastro_history_key(row: dict[str, Any]) -> dict[str, Any]:
@@ -60,10 +63,36 @@ def _cadastro_history_key(row: dict[str, Any]) -> dict[str, Any]:
             "fonte_cadastro": row.get("fonte_cadastro"),
             "codigo_cvm": row.get("codigo_cvm"),
         }
+    cnpj_origem = row.get("cnpj_companhia_origem", row.get("cnpj_companhia"))
+    if not cnpj_tem_digitos_validos(cnpj_origem):
+        raise ValueError("cadastro_history_identity_requires_valid_source_cnpj_or_cvm")
     return {
         "fonte_cadastro": row.get("fonte_cadastro"),
-        "cnpj_companhia": row.get("cnpj_companhia"),
+        "cnpj_companhia_origem": cnpj_origem,
     }
+
+
+def _cadastro_history_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, dict[str, tuple[dict[str, Any], set[str]]]] = {}
+    for row in rows:
+        identity_hash = gerar_hash_canonico(_cadastro_history_key(row))
+        values = _cadastro_history_values(row)
+        market = normalizar_tipo_mercado(row.get("tipo_mercado"))
+        variant_hash = gerar_hash_canonico(values)
+        variants = grouped.setdefault(identity_hash, {})
+        variant = variants.get(variant_hash)
+        if variant is None:
+            variant = (values, set())
+            variants[variant_hash] = variant
+        if market:
+            variant[1].add(market)
+
+    history_rows: list[dict[str, Any]] = []
+    for identity_hash in sorted(grouped):
+        for variant_hash in sorted(grouped[identity_hash]):
+            values, markets = grouped[identity_hash][variant_hash]
+            history_rows.append({**values, "tipos_mercado": sorted(markets)})
+    return history_rows
 
 
 _CAMPOS_NEGOCIO_REGISTRO_CVM = (
@@ -1055,7 +1084,10 @@ def pre_processar_cadastro(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        from app.services.ingestion.history import has_complete_member_history
+        from app.services.ingestion.history import (
+            has_complete_member_history,
+            history_package_matches_source,
+        )
 
         history_baseline_complete = has_complete_member_history(
             db,
@@ -1063,6 +1095,12 @@ def pre_processar_cadastro(
             ano=None,
             member_names=(ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA),
             row_kind="raw_csv",
+        ) and history_package_matches_source(
+            db,
+            tipo_fonte="cadastro",
+            ano=None,
+            logical_file=ARQUIVO_LOGICO_CADASTRO,
+            source_sha256=hash_arquivo,
         )
         if anterior is not None and not force_reimport and history_baseline_complete:
             if materializar_isin_se_inalterado:
@@ -1135,7 +1173,7 @@ def pre_processar_cadastro(
             db,
             run=run,
             source_url=f"{url_aberta}|{url_estrang}",
-            source_filename=f"{ARQUIVO_CADASTRO_ABERTA}+{ARQUIVO_CADASTRO_ESTRANGEIRA}",
+            source_filename=ARQUIVO_LOGICO_CADASTRO,
             content_sha256=hash_arquivo,
             members=[
                 {
@@ -1196,7 +1234,7 @@ def ingerir_cadastro(
 ) -> dict[str, Any]:
     from pathlib import Path
 
-    from app.models.ingestion import IngestionRun
+    from app.models.ingestion import IngestionFile, IngestionFileMember, IngestionRun
     from app.services.ingestion.file_manager import (
         detect_encoding_and_delimiter,
         download_file_to_disk,
@@ -1230,7 +1268,11 @@ def ingerir_cadastro(
     dest_abertas = storage_path / ARQUIVO_CADASTRO_ABERTA
     dest_estrangeiras = storage_path / ARQUIVO_CADASTRO_ESTRANGEIRA
     history_writers: dict[str, Any] = {}
-    history_batches: dict[str, list[dict[str, Any]]] = {}
+    history_rows_by_file: dict[str, list[dict[str, Any]]] = {}
+    history_versions_by_member: dict[str, list[uuid.UUID]] = {
+        ARQUIVO_CADASTRO_ABERTA: [],
+        ARQUIVO_CADASTRO_ESTRANGEIRA: [],
+    }
 
     try:
         # Self-healing fallback: make sure both files are on disk
@@ -1251,11 +1293,15 @@ def ingerir_cadastro(
                 download_file_to_disk(url_estrang, str(dest_estrangeiras), timeout=120)
 
         enc_aberta, del_aberta = detect_encoding_and_delimiter(str(dest_abertas))
-        _, rows_aberta_tuples, _ = read_staged_csv_rows_from_disk(str(dest_abertas), enc_aberta, delimiter=del_aberta)
+        header_aberta, rows_aberta_tuples, _ = read_staged_csv_rows_from_disk(
+            str(dest_abertas), enc_aberta, delimiter=del_aberta
+        )
         abertas = [row for _, row in rows_aberta_tuples]
 
         enc_estrang, del_estrang = detect_encoding_and_delimiter(str(dest_estrangeiras))
-        _, rows_estrang_tuples, _ = read_staged_csv_rows_from_disk(str(dest_estrangeiras), enc_estrang, delimiter=del_estrang)
+        header_estrang, rows_estrang_tuples, _ = read_staged_csv_rows_from_disk(
+            str(dest_estrangeiras), enc_estrang, delimiter=del_estrang
+        )
         estrangeiras = [row for _, row in rows_estrang_tuples]
 
         normalizados: list[dict[str, Any]] = []
@@ -1266,6 +1312,33 @@ def ingerir_cadastro(
         }
         hash_abertas = _sha256_arquivo(dest_abertas)
         hash_estrangeiras = _sha256_arquivo(dest_estrangeiras)
+        hash_arquivo = hashlib.sha256(f"{hash_abertas}:{hash_estrangeiras}".encode()).hexdigest()
+        expected_members = {ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA}
+        prepared_members = (
+            {
+                member.member_name: member
+                for member in db.scalars(
+                    select(IngestionFileMember)
+                    .join(IngestionFile, IngestionFile.id == IngestionFileMember.ingestion_file_id)
+                    .where(
+                        IngestionFile.ingestion_run_id == run.id,
+                        IngestionFileMember.member_name.in_(expected_members),
+                    )
+                ).all()
+            }
+            if run is not None
+            else {}
+        )
+        if set(prepared_members) != expected_members:
+            raise ValueError("cadastro_prepared_members_missing")
+        for member_name, actual_hash in (
+            (ARQUIVO_CADASTRO_ABERTA, hash_abertas),
+            (ARQUIVO_CADASTRO_ESTRANGEIRA, hash_estrangeiras),
+        ):
+            if prepared_members[member_name].member_sha256 != actual_hash:
+                raise ValueError(f"cadastro_prepared_member_hash_mismatch:{member_name}")
+        if execucao.hash_arquivo != hash_arquivo:
+            raise ValueError("cadastro_prepared_pair_hash_mismatch")
 
         from app.services.ingestion.history import record_raw_csv_history
 
@@ -1274,7 +1347,7 @@ def ingerir_cadastro(
                 (ARQUIVO_CADASTRO_ABERTA, dest_abertas, hash_abertas),
                 (ARQUIVO_CADASTRO_ESTRANGEIRA, dest_estrangeiras, hash_estrangeiras),
             ):
-                record_raw_csv_history(
+                raw_version = record_raw_csv_history(
                     db,
                     run=run,
                     member_name=member_name,
@@ -1282,6 +1355,8 @@ def ingerir_cadastro(
                     source_sha256=member_sha256,
                     logical_file=member_name,
                 )
+                if raw_version is not None:
+                    history_versions_by_member[member_name].append(raw_version.id)
 
         from app.services.ingestion.history import HistoryWriter
 
@@ -1295,24 +1370,20 @@ def ingerir_cadastro(
                     run=run,
                     member_name=arquivo,
                     source_sha256=source_sha256,
-                    contract_version="cadastro-normalized-v1",
+                    contract_version="cadastro-normalized-v2",
                     row_kind="cadastro_registro_cvm",
                     logical_file=arquivo,
                     natural_key_fn=_cadastro_history_key,
                 )
                 history_writers[arquivo] = writer
-                history_batches[arquivo] = []
+                history_rows_by_file[arquivo] = []
             return writer
 
         def capturar_historico(arquivo: str, source_sha256: str, row: dict[str, Any]) -> None:
             writer = obter_writer(arquivo, source_sha256)
             if writer is None:
                 return
-            history_batch = history_batches[arquivo]
-            history_batch.append(_cadastro_history_values(row))
-            if len(history_batch) >= _HISTORY_BATCH_SIZE:
-                writer.write_rows(history_batch)
-                history_batch.clear()
+            history_rows_by_file[arquivo].append(row)
 
         obter_writer(ARQUIVO_CADASTRO_ABERTA, hash_abertas)
         obter_writer(ARQUIVO_CADASTRO_ESTRANGEIRA, hash_estrangeiras)
@@ -1351,16 +1422,71 @@ def ingerir_cadastro(
             checksum_fonte=checksum_cadastro,
         )
 
+        coverage_by_member: dict[str, tuple[bool, str | None]] = {}
         for arquivo, writer in history_writers.items():
-            pending = history_batches[arquivo]
+            pending = history_rows_by_file[arquivo]
             if pending:
-                writer.write_rows(pending)
-            complete = rejeitados_por_arquivo[arquivo] == 0
-            writer.finalize(
+                writer.write_rows(_cadastro_history_rows(pending))
+            source_row_count = len(abertas) if arquivo == ARQUIVO_CADASTRO_ABERTA else len(estrangeiras)
+            complete = source_row_count > 0 and rejeitados_por_arquivo[arquivo] == 0
+            coverage_message = None
+            if not complete:
+                coverage_message = "arquivo_vazio" if source_row_count == 0 else "linhas_rejeitadas"
+            coverage_by_member[arquivo] = (complete, coverage_message)
+            version = writer.finalize(
                 complete=complete,
-                coverage_message=None if complete else "linhas_rejeitadas",
+                coverage_message=coverage_message,
             )
+            if version is not None:
+                history_versions_by_member[arquivo].append(version.id)
             writer.close()
+
+        if run is not None:
+            from app.services.ingestion.history import (
+                HistoryPackageMemberInput,
+                record_history_package,
+            )
+
+            header_by_member = {
+                ARQUIVO_CADASTRO_ABERTA: header_aberta,
+                ARQUIVO_CADASTRO_ESTRANGEIRA: header_estrang,
+            }
+            member_size_by_name = {
+                ARQUIVO_CADASTRO_ABERTA: dest_abertas.stat().st_size,
+                ARQUIVO_CADASTRO_ESTRANGEIRA: dest_estrangeiras.stat().st_size,
+            }
+            member_sha_by_name = {
+                ARQUIVO_CADASTRO_ABERTA: hash_abertas,
+                ARQUIVO_CADASTRO_ESTRANGEIRA: hash_estrangeiras,
+            }
+            package_members = []
+            for member_name in (ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA):
+                complete, coverage_message = coverage_by_member[member_name]
+                package_members.append(
+                    HistoryPackageMemberInput(
+                        member_name=member_name,
+                        sha256=member_sha_by_name[member_name],
+                        size_bytes=member_size_by_name[member_name],
+                        header=header_by_member[member_name],
+                        status="captured" if complete else "partial",
+                        coverage_status="complete" if complete else "partial",
+                        history_version_ids=tuple(history_versions_by_member[member_name]),
+                    )
+                )
+            partial_members = [
+                f"{member_name}:{coverage_by_member[member_name][1]}"
+                for member_name in (ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA)
+                if not coverage_by_member[member_name][0]
+            ]
+            record_history_package(
+                db,
+                run=run,
+                logical_file=ARQUIVO_LOGICO_CADASTRO,
+                source_sha256=hash_arquivo,
+                members=package_members,
+                complete=not partial_members,
+                coverage_message=None if not partial_members else ";".join(partial_members),
+            )
 
         from app.services.ingestion.isin import registrar_materializacao_isin
 

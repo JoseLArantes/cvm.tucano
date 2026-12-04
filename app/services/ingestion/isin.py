@@ -19,6 +19,7 @@ from app.services.ingestion.cnpj_registry import cnpj_tem_digitos_validos
 from app.services.ingestion.staging import create_run, update_run_state
 
 _HISTORY_BATCH_SIZE = 1000
+_ISIN_LOGICAL_FILE = "EMISSOR.txt+NUMERACA.TXT"
 
 
 def _lock(db: Session) -> None:
@@ -96,28 +97,36 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
     execucao.finalizada_em = None
     db.commit()
     history_writers: dict[str, Any] = {}
+    history_versions_by_member: dict[str, list[Any]] = {
+        "EMISSOR.txt": [],
+        "NUMERACA.TXT": [],
+    }
+    member_sizes: dict[str, int] = {}
     try:
         client = boto3.client("s3", endpoint_url=settings.radar_cvm_r2_endpoint_url, region_name=settings.radar_cvm_r2_region,
                               aws_access_key_id=settings.radar_cvm_r2_access_key_id, aws_secret_access_key=settings.radar_cvm_r2_secret_access_key)
-        digests: list[str] = []
+        member_digests: list[str] = []
         emissores: dict[str, str] = {}
         referencias: dict[str, str] = {}
         lidas = rejeitadas = 0
+        filtradas_elegibilidade = 0
         emissor_incompleto = False
         numeracao_incompleta = False
         for key in ("emissores/EMISSOR.txt", "emissores/NUMERACA.TXT"):
             response = client.get_object(Bucket=settings.radar_cvm_r2_bucket, Key=key)
             body = response["Body"]
+            member_name = key.rsplit("/", 1)[-1]
+            member_sizes[member_name] = 0
             digest = hashlib.sha256()
             # Keep the download bounded in memory while parsing the source file.
             import tempfile
             with tempfile.TemporaryFile(mode="w+b") as tmp:
                 for chunk in body.iter_chunks(chunk_size=1024 * 1024):
                     digest.update(chunk)
+                    member_sizes[member_name] += len(chunk)
                     tmp.write(chunk)
                 tmp.seek(0)
                 reader = csv.reader(io.TextIOWrapper(tmp, encoding="utf-8-sig", newline=""), strict=True)
-                member_name = key.rsplit("/", 1)[-1]
                 from app.services.ingestion.history import HistoryWriter
 
                 raw_writer = HistoryWriter(
@@ -151,6 +160,7 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
                         if len(row) < 44:
                             raise ValueError("Leiaute de numeracao invalido")
                         if row[20] not in {"ACN", "A", "ARN", "Z"} or row[4][:2] not in {"ES", "EP", "EC", "EF"} or row[1] not in {"N", "A"} or row[42] != "A":
+                            filtradas_elegibilidade += 1
                             continue
                         cnpj = emissores.get(row[3])
                         if not cnpj or not _isin_valido(row[2]):
@@ -164,7 +174,7 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
                     raw_writer.write_rows(raw_batch)
                 raw_writer.finalize(complete=True)
             body.close()
-            digests.append(digest.hexdigest())
+            member_digests.append(digest.hexdigest())
         if not referencias:
             raise ValueError("Nenhum vinculo ISIN valido encontrado")
 
@@ -172,7 +182,7 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
             db,
             run=run,
             member_name="EMISSOR.txt",
-            source_sha256=digests[0],
+            source_sha256=member_digests[0],
             contract_version="isin-normalized-v1",
             row_kind="isin_emissor",
             logical_file="EMISSOR.txt",
@@ -184,12 +194,13 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
             for codigo, cnpj in emissores.items()
         )
         history_writers["EMISSOR.txt"] = emitter_writer
+        projection_source_sha256 = hashlib.sha256(":".join(member_digests).encode()).hexdigest()
         reference_writer = HistoryWriter(
             db,
             run=run,
             member_name="NUMERACA.TXT",
-            source_sha256=digests[1],
-            contract_version="isin-normalized-v1",
+            source_sha256=projection_source_sha256,
+            contract_version="isin-effective-projection-v1",
             row_kind="isin_referencia",
             logical_file="NUMERACA.TXT",
             dataset="isin_referencias",
@@ -205,7 +216,7 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
         if atuais != referencias:
             db.execute(delete(ReferenciaIsin))
             db.add_all(ReferenciaIsin(codigo_isin=k, cnpj_companhia=v) for k, v in referencias.items())
-        execucao.hash_arquivo = hashlib.sha256(":".join(digests).encode()).hexdigest()
+        execucao.hash_arquivo = hashlib.sha256(":".join(member_digests).encode()).hexdigest()
         execucao.total_linhas_lidas = lidas
         execucao.total_inseridos = len(referencias.keys() - atuais.keys())
         execucao.total_atualizados = sum(k in atuais and atuais[k] != v for k, v in referencias.items())
@@ -214,19 +225,69 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
         execucao.status = "sem_alteracao" if atuais == referencias else "sucesso"
         execucao.finalizada_em = datetime.now(UTC)
         update_run_state(run, status=execucao.status, phase="complete", finished_at=execucao.finalizada_em,
-                         quality_summary={"sha256_emissor": digests[0], "sha256_numeracao": digests[1], "rejeitados": rejeitadas})
+                         quality_summary={
+                             "sha256_emissor": member_digests[0],
+                             "sha256_numeracao": member_digests[1],
+                             "linhas_filtradas_elegibilidade": filtradas_elegibilidade,
+                             "linhas_rejeitadas_projecao": rejeitadas,
+                         })
+        normalized_complete_by_member = {
+            "EMISSOR.txt": not emissor_incompleto,
+            "NUMERACA.TXT": not numeracao_incompleta,
+        }
+        effective_projection_id = None
         for member_name, complete in (
             ("EMISSOR.txt", not emissor_incompleto),
             ("NUMERACA.TXT", not numeracao_incompleta),
         ):
             writer = history_writers[member_name]
-            writer.finalize(
+            version = writer.finalize(
                 complete=complete,
                 coverage_message=None if complete else "linhas_rejeitadas",
             )
+            if version is not None:
+                history_versions_by_member[member_name].append(version.id)
+                if member_name == "NUMERACA.TXT":
+                    effective_projection_id = version.id
             writer.close()
         for member_name in ("EMISSOR.txt", "NUMERACA.TXT"):
-            history_writers[f"raw:{member_name}"].close()
+            raw_writer = history_writers[f"raw:{member_name}"]
+            raw_version = raw_writer.finalize(complete=True)
+            if raw_version is not None:
+                history_versions_by_member[member_name].append(raw_version.id)
+            raw_writer.close()
+        if effective_projection_id is not None:
+            history_versions_by_member["EMISSOR.txt"].append(effective_projection_id)
+
+        from app.services.ingestion.history import HistoryPackageMemberInput, record_history_package
+
+        package_members = []
+        for member_name, member_digest in zip(
+            ("EMISSOR.txt", "NUMERACA.TXT"), member_digests, strict=True
+        ):
+            projection_complete = all(normalized_complete_by_member.values())
+            member_complete = normalized_complete_by_member[member_name] and projection_complete
+            package_members.append(
+                HistoryPackageMemberInput(
+                    member_name=member_name,
+                    sha256=member_digest,
+                    size_bytes=member_sizes[member_name],
+                    header=None,
+                    status="captured" if member_complete else "partial",
+                    coverage_status="complete" if member_complete else "partial",
+                    history_version_ids=tuple(history_versions_by_member[member_name]),
+                )
+            )
+        package_complete = all(normalized_complete_by_member.values())
+        record_history_package(
+            db,
+            run=run,
+            logical_file=_ISIN_LOGICAL_FILE,
+            source_sha256=projection_source_sha256,
+            members=package_members,
+            complete=package_complete,
+            coverage_message=None if package_complete else "linhas_rejeitadas_na_projecao",
+        )
         history_writers.clear()
         db.commit()
         return {"status": execucao.status, "execucao_id": str(execucao.id)}

@@ -1,5 +1,7 @@
+import hashlib
 import uuid
 import zipfile
+from collections.abc import Sequence
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -12,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models.fii import FiiInformeAtivoPassivo, FiiInformeComplemento, FiiInformeGeral
-from app.models.ingestion import IngestionHistoryVersion
+from app.models.ingestion import IngestionHistoryPackageVersion, IngestionHistoryVersion
 from app.models.ingestion_queue import IngestionQueueItem
 from app.models.sincronizacao import ExecucaoSincronizacao, HistoricoAlteracaoCampo
 from app.services.ingestion import fii as fii_service
@@ -23,6 +25,7 @@ def _zip(
     year: int,
     *,
     two_types: bool = False,
+    reverse_rows: bool = False,
     financial_values: tuple[str, ...] = ("100.25", "100.25"),
     cnpj: str = "12.345.678/0001-90",
     reference: str | None = None,
@@ -43,21 +46,26 @@ def _zip(
     ]
     if two_types:
         general_rows.append(f"Classe;{cnpj};{reference};1;Classe Exemplo;12.5")
+    if reverse_rows:
+        general_rows.reverse()
+    complement_rows = [
+        f"{cnpj};{reference};1;{value};-1E-20" for value in financial_values
+    ]
+    active_passive_rows = [
+        f"{cnpj};{reference};1;200;75" for _ in range(2 if two_types else 1)
+    ]
+    if reverse_rows:
+        complement_rows.reverse()
+        active_passive_rows.reverse()
     sections = {
         "geral": (general_header, "\n".join(general_rows)),
         "complemento": (
             f"{cnpj_header};Data_Referencia;Versao;Patrimonio_Liquido;Percentual_Dividend_Yield_Mes",
-            "\n".join(
-                f"{cnpj};{reference};1;{value};-1E-20"
-                for value in financial_values
-            ),
+            "\n".join(complement_rows),
         ),
         "ativo_passivo": (
             f"{cnpj_header};Data_Referencia;Versao;Total_Investido;Total_Passivo",
-            "\n".join(
-                f"{cnpj};{reference};1;200;75"
-                for _ in range(2 if two_types else 1)
-            ),
+            "\n".join(active_passive_rows),
         ),
     }
     archive = BytesIO()
@@ -121,9 +129,10 @@ def test_fii_ingestion_persists_raw_and_normalized_history_and_reuses_baseline(
     settings = get_settings()
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
     monkeypatch.setattr(fii_service, "SessionLocal", lambda: db_session)
+    archive_payload = _zip(2026)
 
     class Response:
-        content = _zip(2026)
+        content = archive_payload
 
         @staticmethod
         def raise_for_status() -> None:
@@ -146,6 +155,21 @@ def test_fii_ingestion_persists_raw_and_normalized_history_and_reuses_baseline(
         "fii_complemento",
         "fii_ativo_passivo",
     }
+    package = db_session.scalar(
+        select(IngestionHistoryPackageVersion).where(IngestionHistoryPackageVersion.tipo_fonte == "fii")
+    )
+    assert package is not None
+    assert package.coverage_status == "complete"
+    assert package.source_sha256 == hashlib.sha256(archive_payload).hexdigest()
+    from app.services.ingestion.history import list_history_package_members
+
+    package_members = list_history_package_members(db_session, package.id)
+    assert {member["member_name"] for member in package_members} == {
+        "inf_mensal_fii_geral_2026.csv",
+        "inf_mensal_fii_complemento_2026.csv",
+        "inf_mensal_fii_ativo_passivo_2026.csv",
+    }
+    assert all(len(member["history_version_ids"]) == 2 for member in package_members)
 
     from app.services.ingestion.history import get_history_version, iter_history_records
 
@@ -171,6 +195,114 @@ def test_fii_ingestion_persists_raw_and_normalized_history_and_reuses_baseline(
     second = fii_service.processar_informe_fii(ano=2026, task_id="fii-history-second")
 
     assert second["status"] == "sem_alteracao"
+    assert db_session.query(IngestionHistoryPackageVersion).count() == 1
+
+
+def test_fii_history_is_order_independent_and_tracks_variant_withdrawal_and_reappearance(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_session: Session,
+) -> None:
+    from app.services.ingestion import history
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(fii_service, "SessionLocal", lambda: db_session)
+    payloads = [
+        _zip(2026, two_types=True),
+        _zip(2026, two_types=True, reverse_rows=True),
+        _zip(2026, financial_values=("100.25",)),
+        _zip(2026, two_types=True),
+    ]
+
+    class Response:
+        @staticmethod
+        def raise_for_status() -> None:
+            return None
+
+        @property
+        def content(self) -> bytes:
+            return payloads.pop(0)
+
+    monkeypatch.setattr(httpx, "get", lambda *_args, **_kwargs: Response())
+
+    results = [
+        fii_service.processar_informe_fii(ano=2026, task_id=f"fii-history-{index}")
+        for index in range(4)
+    ]
+    assert [result["status"] for result in results] == ["sucesso"] * 4
+
+    def ordered_versions(versions: Sequence[IngestionHistoryVersion]) -> list[IngestionHistoryVersion]:
+        by_id = {version.id: version for version in versions}
+        roots = [version for version in versions if version.parent_version_id not in by_id]
+        assert len(roots) == 1
+        ordered = [roots[0]]
+        while len(ordered) < len(versions):
+            children = [version for version in versions if version.parent_version_id == ordered[-1].id]
+            assert len(children) == 1
+            ordered.append(children[0])
+        return ordered
+
+    general_versions = ordered_versions(db_session.scalars(
+        select(IngestionHistoryVersion)
+        .where(
+            IngestionHistoryVersion.tipo_fonte == "fii",
+            IngestionHistoryVersion.ano == 2026,
+            IngestionHistoryVersion.row_kind == "fii_geral",
+        )
+        .order_by(IngestionHistoryVersion.created_at.asc())
+    ).all())
+    assert len(general_versions) == 4
+    assert len({version.ingestion_run_id for version in general_versions}) == 4
+    reordered = history.iter_history_changes(
+        db_session,
+        str(general_versions[1].id),
+        general_versions[1].membro,
+        base_version_id=str(general_versions[0].id),
+    )
+    assert reordered["items"] == []
+    withdrawn = history.iter_history_changes(
+        db_session,
+        str(general_versions[2].id),
+        general_versions[2].membro,
+        base_version_id=str(general_versions[1].id),
+    )
+    assert [change["change_type"] for change in withdrawn["items"]] == ["removed"]
+    assert withdrawn["items"][0]["natural_key"]["tipo"] == "classe"
+    reappeared = history.iter_history_changes(
+        db_session,
+        str(general_versions[3].id),
+        general_versions[3].membro,
+        base_version_id=str(general_versions[2].id),
+    )
+    assert [change["change_type"] for change in reappeared["items"]] == ["inserted"]
+
+    complement_versions = ordered_versions(db_session.scalars(
+        select(IngestionHistoryVersion)
+        .where(
+            IngestionHistoryVersion.tipo_fonte == "fii",
+            IngestionHistoryVersion.ano == 2026,
+            IngestionHistoryVersion.row_kind == "fii_complemento",
+        )
+        .order_by(IngestionHistoryVersion.created_at.asc())
+    ).all())
+    assert len(complement_versions) == 4
+    assert complement_versions[1].inserted_count == complement_versions[1].removed_count == 0
+    assert complement_versions[1].unchanged_count == 2
+    variants_withdrawn = history.iter_history_changes(
+        db_session,
+        str(complement_versions[2].id),
+        complement_versions[2].membro,
+        base_version_id=str(complement_versions[1].id),
+    )
+    assert [change["change_type"] for change in variants_withdrawn["items"]] == ["variants_changed"]
+    variants_reappeared = history.iter_history_changes(
+        db_session,
+        str(complement_versions[3].id),
+        complement_versions[3].membro,
+        base_version_id=str(complement_versions[2].id),
+    )
+    assert [change["change_type"] for change in variants_reappeared["items"]] == ["variants_changed"]
 
 
 def test_fii_financial_variants_resolve_identical_rows_and_keep_conflicts(db_session: Session) -> None:

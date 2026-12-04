@@ -22,12 +22,16 @@ def buscar_execucao_hash_existente(
     hash_arquivo: str,
     execucao_atual_id: UUID,
 ) -> ExecucaoSincronizacao | None:
-    return db.scalar(
+    latest_successful = db.scalar(
         select(ExecucaoSincronizacao).where(
             ExecucaoSincronizacao.tipo_fonte == tipo_fonte,
             ExecucaoSincronizacao.ano == ano,
-            ExecucaoSincronizacao.hash_arquivo == hash_arquivo,
             ExecucaoSincronizacao.status.in_(STATUSS_REAPROVEITAVEIS_EXECUCAO),
             ExecucaoSincronizacao.id != execucao_atual_id,
         )
+        .order_by(ExecucaoSincronizacao.iniciada_em.desc(), ExecucaoSincronizacao.id.desc())
+        .limit(1)
     )
+    if latest_successful is None or latest_successful.hash_arquivo != hash_arquivo:
+        return None
+    return latest_successful

@@ -595,11 +595,13 @@ def _parse_zip(payload: bytes, ano: int) -> tuple[dict[str, tuple[list[str], lis
 def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = False) -> dict[str, Any]:
     db = SessionLocal()
     started = datetime.now(UTC)
-    history_writers: list[Any] = []
+    history_writers: dict[str, Any] = {}
+    history_versions_by_member: dict[str, list[Any]] = {}
     try:
         execution = adotar_ou_criar_execucao_sincronizacao(db, tipo_fonte="fii", ano=ano, task_id=task_id)
         execution.status = "em_execucao"
         execution.iniciada_em = started
+        db.flush()
         run = db.scalar(select(IngestionRun).where(IngestionRun.execucao_sincronizacao_id == execution.id).order_by(IngestionRun.created_at.desc()).limit(1))
         if run is None:
             run = create_run(db, tipo_fonte="fii", ano=ano, execucao_sincronizacao_id=execution.id, requested_by_task_id=task_id)
@@ -625,7 +627,10 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
                    ExecucaoSincronizacao.id != execution.id)
             .order_by(ExecucaoSincronizacao.iniciada_em.desc()).limit(1)
         )
-        from app.services.ingestion.history import has_complete_member_history
+        from app.services.ingestion.history import (
+            has_complete_member_history,
+            history_package_matches_source,
+        )
 
         expected_history_members = tuple(
             f"inf_mensal_fii_{section}_{ano}.csv" for section in _SECTIONS
@@ -645,6 +650,12 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
                 row_kind=f"fii_{section}",
             )
             for section, member_name in zip(_SECTIONS, expected_history_members, strict=True)
+        ) and history_package_matches_source(
+            db,
+            tipo_fonte="fii",
+            ano=ano,
+            logical_file=f"inf_mensal_fii_{ano}.zip",
+            source_sha256=archive_hash,
         )
         if (
             latest_valid is not None
@@ -660,12 +671,18 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
 
         _ = _NORMALIZER_VERSION
         members, row_counts = _parse_zip(archive_payload, ano)
-        from app.services.ingestion.history import HistoryWriter, record_raw_csv_history
+        from app.services.ingestion.history import (
+            HistoryPackageMemberInput,
+            HistoryWriter,
+            record_history_package,
+            record_raw_csv_history,
+        )
 
         for section, (_header, rows, member_payload) in members.items():
             member_name = f"inf_mensal_fii_{section}_{ano}.csv"
             member_sha256 = hashlib.sha256(member_payload).hexdigest()
-            record_raw_csv_history(
+            history_versions_by_member[member_name] = []
+            raw_version = record_raw_csv_history(
                 db,
                 run=run,
                 member_name=member_name,
@@ -673,6 +690,8 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
                 source_sha256=member_sha256,
                 logical_file=f"inf_mensal_fii_{ano}.zip",
             )
+            if raw_version is not None:
+                history_versions_by_member[member_name].append(raw_version.id)
             writer = HistoryWriter(
                 db,
                 run=run,
@@ -684,7 +703,7 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
                 natural_key_fn=_fii_history_key,
             )
             writer.write_rows(_fii_history_values(row) for row in rows)
-            history_writers.append(writer)
+            history_writers[member_name] = writer
         storage_dir = Path(settings.storage_dir) / str(execution.id)
         storage_dir.mkdir(parents=True, exist_ok=True)
         archive_path = storage_dir / f"inf_mensal_fii_{ano}.zip"
@@ -757,16 +776,40 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
         update_run_state(run, status="sucesso", phase="complete", quality_summary={"source_rows": row_counts, "inserted": execution.total_inseridos,
                           "updated": execution.total_atualizados, "unchanged": execution.total_inalterados},
                          change_summary=changes, finished_at=execution.finalizada_em)
-        for writer in history_writers:
-            writer.finalize(complete=True)
+        package_members = []
+        for section, (header, _rows, member_payload) in members.items():
+            member_name = f"inf_mensal_fii_{section}_{ano}.csv"
+            writer = history_writers[member_name]
+            normalized_version = writer.finalize(complete=True)
+            if normalized_version is not None:
+                history_versions_by_member[member_name].append(normalized_version.id)
             writer.close()
+            package_members.append(
+                HistoryPackageMemberInput(
+                    member_name=member_name,
+                    sha256=hashlib.sha256(member_payload).hexdigest(),
+                    size_bytes=len(member_payload),
+                    header=header,
+                    status="captured",
+                    coverage_status="complete",
+                    history_version_ids=tuple(history_versions_by_member[member_name]),
+                )
+            )
+        record_history_package(
+            db,
+            run=run,
+            logical_file=f"inf_mensal_fii_{ano}.zip",
+            source_sha256=archive_hash,
+            members=package_members,
+            complete=True,
+        )
         history_writers.clear()
         db.commit()
         return {"status": execution.status, "execucao_id": str(execution.id), "total_linhas_lidas": execution.total_linhas_lidas,
                 "total_inseridos": execution.total_inseridos, "total_atualizados": execution.total_atualizados,
                 "total_inalterados": execution.total_inalterados, "mudancas": changes}
     except Exception as exc:
-        for writer in history_writers:
+        for writer in history_writers.values():
             writer.close()
         db.rollback()
         failed_execution = db.scalar(select(ExecucaoSincronizacao).where(ExecucaoSincronizacao.id_tarefa == task_id).limit(1))

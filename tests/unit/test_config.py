@@ -47,6 +47,17 @@ def test_configura_pgbouncer_e_janela_de_materializacao() -> None:
     assert settings.analise_materializacao_max_active_chunks == 4
 
 
+def test_configura_fontes_habilitadas_para_historico_de_ingestao() -> None:
+    settings = Settings.model_validate(
+        {"INGESTION_HISTORY_ENABLED_SOURCES": " cadastro, dfp,itr,, "}
+    )
+
+    assert settings.ingestion_history_enabled_source_set == frozenset({"cadastro", "dfp", "itr"})
+    assert Settings.model_validate(
+        {"INGESTION_HISTORY_ENABLED_SOURCES": ""}
+    ).ingestion_history_enabled_source_set == frozenset()
+
+
 def test_configura_ttl_token_por_alias() -> None:
     settings = Settings.model_validate({"ACCESS_TOKEN_TTL_MINUTES": 30})
     assert settings.access_token_ttl_minutes == 30

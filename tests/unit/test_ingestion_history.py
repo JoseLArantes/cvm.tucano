@@ -1,16 +1,27 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import sys
+import tempfile
 from collections.abc import Callable
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy.orm import Session
 
-from app.models.ingestion import IngestionHistoryHead, IngestionRun
+from app.models.ingestion import (
+    IngestionHistoryHead,
+    IngestionHistoryPackageObservation,
+    IngestionHistoryVersion,
+    IngestionRun,
+)
 from app.services.ingestion import history
-from app.services.ingestion.versioned_artifact_store import LocalVersionedArtifactStore
+from app.services.ingestion.versioned_artifact_store import LocalVersionedArtifactStore, S3VersionedArtifactStore
 
 
 def _run(db_session: Session, year: int = 2025) -> IngestionRun:
@@ -30,17 +41,29 @@ def _writer(
     *,
     key: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     contract_version: str = "normalized-record-v1",
+    source_sha256: str = "a" * 64,
 ) -> history.HistoryWriter:
     return history.HistoryWriter(
         db_session,
         run=run,
         member_name="dfp_cia_aberta_2025.csv",
         row_kind="demo",
-        source_sha256="a" * 64,
+        source_sha256=source_sha256,
         contract_version=contract_version,
         logical_file="dfp_2025.zip",
         natural_key_fn=key,
     )
+
+
+def _finalize(
+    writer: history.HistoryWriter,
+    *,
+    complete: bool = True,
+    coverage_message: str | None = None,
+) -> IngestionHistoryVersion:
+    version = writer.finalize(complete=complete, coverage_message=coverage_message)
+    assert version is not None
+    return version
 
 
 def test_history_counts_rows_not_duplicate_ordinals(
@@ -59,7 +82,7 @@ def test_history_counts_rows_not_duplicate_ordinals(
                 {"id": "duplicate", "value": 3},
             ]
         )
-        base = writer.finalize()
+        base = _finalize(writer)
     db_session.commit()
 
     with _writer(db_session, _run(db_session), key=key) as writer:
@@ -71,7 +94,7 @@ def test_history_counts_rows_not_duplicate_ordinals(
                 {"id": "four", "value": 4},
             ]
         )
-        current = writer.finalize()
+        current = _finalize(writer)
     db_session.commit()
 
     assert current.inserted_count == 1
@@ -97,12 +120,12 @@ def test_history_change_pages_are_bounded_and_continue_after_cursor(
 
     with _writer(db_session, _run(db_session), key=key) as writer:
         writer.write_rows([{"id": str(index), "value": 0} for index in range(4)])
-        base = writer.finalize()
+        base = _finalize(writer)
     db_session.commit()
 
     with _writer(db_session, _run(db_session), key=key) as writer:
         writer.write_rows([{"id": str(index), "value": 1} for index in range(4)])
-        current = writer.finalize()
+        current = _finalize(writer)
     db_session.commit()
 
     first = history.iter_history_changes(
@@ -127,6 +150,16 @@ def test_history_change_pages_are_bounded_and_continue_after_cursor(
     assert {item["identity_hash"] for item in first["items"]}.isdisjoint(
         {item["identity_hash"] for item in second["items"]}
     )
+    with pytest.raises(ValueError, match="cursor_historico_contexto_incompativel"):
+        history.iter_history_changes(
+            db_session,
+            str(current.id),
+            current.membro,
+            base_version_id=str(base.id),
+            cursor=first["next_cursor"],
+            limit=2,
+            change_type="updated",
+        )
 
 
 def test_partial_history_does_not_advance_comparable_head(
@@ -137,12 +170,12 @@ def test_partial_history_does_not_advance_comparable_head(
 
     with _writer(db_session, _run(db_session)) as writer:
         writer.write_rows([{"value": "first"}])
-        complete = writer.finalize()
+        complete = _finalize(writer)
     db_session.commit()
 
     with _writer(db_session, _run(db_session)) as writer:
         writer.write_rows([{"value": "partial"}])
-        partial = writer.finalize(complete=False, coverage_message="rejected rows")
+        partial = _finalize(writer, complete=False, coverage_message="rejected rows")
     db_session.commit()
 
     head = db_session.query(IngestionHistoryHead).one()
@@ -156,6 +189,57 @@ def test_partial_history_does_not_advance_comparable_head(
         )
 
 
+def test_partial_history_retry_can_publish_complete_version_for_same_run(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    run = _run(db_session)
+
+    with _writer(db_session, run) as writer:
+        writer.write_rows([{"value": "recovered"}])
+        partial = _finalize(writer, complete=False, coverage_message="temporary parse failure")
+    db_session.commit()
+
+    with _writer(db_session, run) as writer:
+        writer.write_rows([{"value": "recovered"}])
+        complete = _finalize(writer)
+    db_session.commit()
+
+    assert partial.id != complete.id
+    assert partial.coverage_status == "partial"
+    assert complete.coverage_status == "complete"
+    head = db_session.query(IngestionHistoryHead).one()
+    assert head.latest_version_id == complete.id
+    versions = db_session.query(IngestionHistoryVersion).filter_by(ingestion_run_id=run.id).all()
+    assert {version.id for version in versions} == {partial.id, complete.id}
+
+
+def test_late_complete_history_version_does_not_regress_scope_head(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    older_run = _run(db_session)
+    older_run.started_at = datetime(2020, 1, 1)
+    newer_run = _run(db_session)
+
+    with _writer(db_session, newer_run) as writer:
+        writer.write_rows([{"value": "newer"}])
+        newer = _finalize(writer)
+    db_session.commit()
+
+    with _writer(db_session, older_run) as writer:
+        writer.write_rows([{"value": "older"}])
+        older = _finalize(writer)
+    db_session.commit()
+
+    head = db_session.query(IngestionHistoryHead).one()
+    assert head.latest_version_id == newer.id
+    assert older.is_base_snapshot is True
+    assert older.parent_version_id is None
+
+
 def test_contract_change_starts_a_new_comparison_base(
     db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -164,12 +248,12 @@ def test_contract_change_starts_a_new_comparison_base(
 
     with _writer(db_session, _run(db_session), contract_version="record-v1") as writer:
         writer.write_rows([{"value": "old"}])
-        previous = writer.finalize()
+        previous = _finalize(writer)
     db_session.commit()
 
     with _writer(db_session, _run(db_session), contract_version="record-v2") as writer:
         writer.write_rows([{"value": "new"}])
-        current = writer.finalize()
+        current = _finalize(writer)
     db_session.commit()
 
     assert current.is_base_snapshot is True
@@ -177,6 +261,7 @@ def test_contract_change_starts_a_new_comparison_base(
     manifest = history.get_history_version(db_session, str(current.id))
     assert manifest is not None
     assert manifest["parent_version_id"] == str(previous.id)
+    assert manifest["execucao_sincronizacao_id"] is None
     with pytest.raises(ValueError, match="base_historica_ausente"):
         history.iter_history_changes(db_session, str(current.id), current.membro)
 
@@ -198,6 +283,7 @@ def test_raw_csv_history_ignores_line_reordering(
         logical_file="sample.zip",
     )
     db_session.commit()
+    assert before is not None
     current = history.record_raw_csv_history(
         db_session,
         run=_run(db_session),
@@ -207,6 +293,7 @@ def test_raw_csv_history_ignores_line_reordering(
         logical_file="sample.zip",
     )
     db_session.commit()
+    assert current is not None
 
     assert current.inserted_count == 0
     assert current.removed_count == 0
@@ -275,11 +362,11 @@ def test_empty_snapshot_is_partial_and_does_not_advance_history_head(
 
     with _writer(db_session, _run(db_session)) as writer:
         writer.write_rows([{"value": "baseline"}])
-        first = writer.finalize()
+        first = _finalize(writer)
     db_session.commit()
 
     with _writer(db_session, _run(db_session)) as writer:
-        empty = writer.finalize()
+        empty = _finalize(writer)
     db_session.commit()
 
     head = db_session.query(IngestionHistoryHead).one()
@@ -297,12 +384,12 @@ def test_decimal_scale_is_preserved_in_historical_values_and_changes(
 
     with _writer(db_session, _run(db_session), key=key) as writer:
         writer.write_rows([{"id": "value", "amount": Decimal("100.00")}])
-        base = writer.finalize()
+        base = _finalize(writer)
     db_session.commit()
 
     with _writer(db_session, _run(db_session), key=key) as writer:
         writer.write_rows([{"id": "value", "amount": Decimal("100.0")}])
-        current = writer.finalize()
+        current = _finalize(writer)
     db_session.commit()
 
     changes = history.iter_history_changes(
@@ -337,6 +424,7 @@ def test_raw_csv_column_reordering_does_not_change_every_data_row(
         logical_file="sample.zip",
     )
     db_session.commit()
+    assert before is not None and current is not None
 
     assert current.inserted_count == 1
     assert current.removed_count == 1
@@ -379,3 +467,638 @@ def test_complete_member_history_requires_every_required_member(
         member_names=("required.csv",),
         row_kind="raw_csv",
     )
+
+
+def test_partitioned_history_reuses_unchanged_partitions_and_records_a_delta(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    key: Callable[[dict[str, Any]], dict[str, Any]] = _key_by_id
+
+    ids_by_prefix: dict[str, list[str]] = {}
+    for index in range(20_000):
+        value = f"row-{index}"
+        prefix = hashlib.sha256(history._canonical_json({"id": value}).encode()).hexdigest()[:2]
+        ids_by_prefix.setdefault(prefix, []).append(value)
+        if len(ids_by_prefix[prefix]) >= 40 and len(ids_by_prefix) >= 2:
+            break
+    changed_prefix = next(prefix for prefix, prefix_ids in ids_by_prefix.items() if len(prefix_ids) >= 40)
+    stable_prefix = next(prefix for prefix in ids_by_prefix if prefix != changed_prefix)
+    changed_ids = ids_by_prefix[changed_prefix][:40]
+    stable_id = ids_by_prefix[stable_prefix][0]
+
+    with _writer(db_session, _run(db_session), key=key) as writer:
+        writer.write_rows(
+            [
+                {"id": value, "value": hashlib.sha256(value.encode()).hexdigest()}
+                for value in changed_ids
+            ]
+            + [{"id": stable_id, "value": "stable"}]
+        )
+        base = _finalize(writer)
+    db_session.commit()
+
+    with _writer(db_session, _run(db_session), key=key) as writer:
+        writer.write_rows(
+            [
+                {
+                    "id": value,
+                    "value": "changed" if index == 0 else hashlib.sha256(value.encode()).hexdigest(),
+                }
+                for index, value in enumerate(changed_ids)
+            ]
+            + [{"id": stable_id, "value": "stable"}]
+        )
+        current = _finalize(writer)
+    db_session.commit()
+    assert base is not None and current is not None
+
+    with store.open_stream(base.manifest_key) as stream:
+        base_index = json.load(stream)
+    with store.open_stream(current.manifest_key) as stream:
+        current_index = json.load(stream)
+
+    assert current_index["version"] == 2
+    assert current_index["partitions"][stable_prefix] == base_index["partitions"][stable_prefix]
+    assert current_index["partitions"][changed_prefix]["delta_count"] == 1
+    assert [layer["kind"] for layer in current_index["partitions"][changed_prefix]["layers"]] == [
+        "base",
+        "delta",
+    ]
+    assert current.updated_count == 1
+    assert current.unchanged_count == 40
+    records = {row["natural_key"]["id"]: row for row in history._version_records(store, current)}
+    assert records[changed_ids[0]]["values"] == {"id": changed_ids[0], "value": "changed"}
+    assert records[stable_id]["values"] == {"id": stable_id, "value": "stable"}
+
+
+def test_partitioned_history_preserves_a_b_a_versions_and_reconstructs_each(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    key: Callable[[dict[str, Any]], dict[str, Any]] = _key_by_id
+    versions: list[IngestionHistoryVersion] = []
+
+    for value, source_sha256 in (("A", "1" * 64), ("B", "2" * 64), ("A", "1" * 64)):
+        with _writer(
+            db_session,
+            _run(db_session),
+            key=key,
+            source_sha256=source_sha256,
+        ) as writer:
+            writer.write_rows([{"id": "stable", "value": value}])
+            versions.append(_finalize(writer))
+        db_session.commit()
+
+    first, middle, last = versions
+    assert len({version.id for version in versions}) == 3
+    assert middle.parent_version_id == first.id
+    assert last.parent_version_id == middle.id
+    for version, expected in ((first, "A"), (middle, "B"), (last, "A")):
+        records = list(history._version_records(store, version))
+        assert [item["values"]["value"] for item in records] == [expected]
+
+    changes = history.iter_history_changes(
+        db_session,
+        str(last.id),
+        last.membro,
+        base_version_id=str(middle.id),
+    )
+    assert changes["items"][0]["change_type"] == "updated"
+    assert changes["items"][0]["before"] == {"id": "stable", "value": "B"}
+    assert changes["items"][0]["after"] == {"id": "stable", "value": "A"}
+
+
+def test_partitioned_history_compacts_after_eight_deltas(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    key: Callable[[dict[str, Any]], dict[str, Any]] = _key_by_id
+    ids_by_prefix: dict[str, list[str]] = {}
+    for index in range(100_000):
+        value = f"compact-{index}"
+        prefix = hashlib.sha256(history._canonical_json({"id": value}).encode()).hexdigest()[:2]
+        ids_by_prefix.setdefault(prefix, []).append(value)
+        if len(ids_by_prefix[prefix]) == 100:
+            break
+    selected_prefix = next(prefix for prefix, values in ids_by_prefix.items() if len(values) == 100)
+    selected_ids = ids_by_prefix[selected_prefix]
+    stable_values = {
+        value: hashlib.sha256(value.encode()).hexdigest() * 2 for value in selected_ids
+    }
+    source_hashes = [hashlib.sha256(f"compact-run-{index}".encode()).hexdigest() for index in range(9)]
+
+    with _writer(
+        db_session,
+        _run(db_session),
+        key=key,
+        source_sha256=source_hashes[0],
+    ) as writer:
+        writer.write_rows([{"id": value, "value": stable_values[value]} for value in selected_ids])
+        base = _finalize(writer)
+    db_session.commit()
+    assert base is not None
+
+    current_value = "updated-0"
+    for index in range(1, 9):
+        with _writer(
+            db_session,
+            _run(db_session),
+            key=key,
+            source_sha256=source_hashes[index],
+        ) as writer:
+            rows = [
+                {"id": value, "value": current_value if value == selected_ids[0] else stable_values[value]}
+                for value in selected_ids
+            ]
+            writer.write_rows(rows)
+            current = _finalize(writer)
+        db_session.commit()
+        assert current is not None
+        with store.open_stream(current.manifest_key) as stream:
+            manifest = json.load(stream)
+        partition = manifest["partitions"][selected_prefix]
+        if index < 8:
+            assert partition["delta_count"] == index
+            assert [layer["kind"] for layer in partition["layers"]][-1] == "delta"
+        else:
+            assert partition["delta_count"] == 0
+            assert [layer["kind"] for layer in partition["layers"]] == ["base"]
+        current_value = f"updated-{index}"
+
+    latest_records = {row["natural_key"]["id"]: row for row in history._version_records(store, current)}
+    assert latest_records[selected_ids[0]]["values"]["value"] == "updated-7"
+
+
+def test_history_cursor_is_bound_to_version_member_and_filters(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class TrackingStore(LocalVersionedArtifactStore):
+        def __init__(self, root: Path) -> None:
+            super().__init__(root)
+            self.verified_keys: list[str] = []
+
+        def verify(self, key: str, expected_sha256: str, expected_size: int | None = None) -> bool:
+            self.verified_keys.append(key)
+            return super().verify(key, expected_sha256, expected_size)
+
+    store = TrackingStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    key: Callable[[dict[str, Any]], dict[str, Any]] = _key_by_id
+    ids_by_prefix: dict[str, str] = {}
+    for index in range(100):
+        value = f"cursor-{index}"
+        prefix = hashlib.sha256(history._canonical_json({"id": value}).encode()).hexdigest()[:2]
+        ids_by_prefix.setdefault(prefix, value)
+        if len(ids_by_prefix) == 2:
+            break
+    ids = list(ids_by_prefix.values())
+
+    with _writer(db_session, _run(db_session), key=key) as writer:
+        writer.write_rows([{"id": value, "value": value} for value in ids])
+        version = _finalize(writer)
+    db_session.commit()
+    assert version is not None
+
+    page = history.iter_history_records(db_session, str(version.id), version.membro, limit=1)
+    assert page["next_cursor"] is not None
+    with store.open_stream(version.manifest_key) as stream:
+        manifest = json.load(stream)
+    first_prefix = sorted(manifest["partitions"])[0]
+    first_partition_keys = {
+        layer["key"] for layer in manifest["partitions"][first_prefix]["layers"]
+    }
+    store.verified_keys.clear()
+    next_page = history.iter_history_records(
+        db_session,
+        str(version.id),
+        version.membro,
+        cursor=page["next_cursor"],
+        limit=1,
+    )
+    assert len(next_page["items"]) == 1
+    assert not first_partition_keys.intersection(store.verified_keys)
+    with pytest.raises(ValueError, match="cursor_historico_contexto_incompativel"):
+        history.iter_history_records(
+            db_session,
+            str(version.id),
+            version.membro,
+            cursor=page["next_cursor"],
+            limit=1,
+            key_filter={"id": "other"},
+        )
+
+    with _writer(db_session, _run(db_session), key=key) as writer:
+        writer.write_rows([{"id": "later", "value": "later"}])
+        _finalize(writer)
+    db_session.commit()
+    version_page = history.list_history_versions(
+        db_session,
+        file_id="dfp:2025:dfp_2025.zip",
+        limit=1,
+    )
+    assert version_page["next_cursor"] is not None
+    with pytest.raises(ValueError, match="cursor_historico_contexto_incompativel"):
+        history.list_history_versions(
+            db_session,
+            file_id="dfp:2025:another.zip",
+            cursor=version_page["next_cursor"],
+            limit=1,
+        )
+
+
+def test_history_noop_when_source_is_not_enabled(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        history,
+        "get_settings",
+        lambda: SimpleNamespace(ingestion_history_enabled_source_set=frozenset()),
+    )
+    monkeypatch.setattr(history, "_artifact_store", lambda: pytest.fail("disabled_history_must_not_open_store"))
+    monkeypatch.setattr(
+        tempfile,
+        "NamedTemporaryFile",
+        lambda **_kwargs: pytest.fail("disabled_history_must_not_create_staging_file"),
+    )
+    run = _run(db_session)
+
+    with history.HistoryWriter(
+        db_session,
+        run=run,
+        member_name="member.csv",
+        row_kind="raw_csv",
+        source_sha256="a" * 64,
+        contract_version="raw-csv-v1",
+    ) as writer:
+        assert writer.write_rows([{"value": 1}]) == 0
+        assert writer.finalize() is None
+    assert history.record_history_package(
+        db_session,
+        run=run,
+        logical_file="dfp_2025.zip",
+        source_sha256="a" * 64,
+        members=(),
+        complete=True,
+    ) is None
+    assert history.record_raw_csv_history(
+        db_session,
+        run=run,
+        member_name="member.csv",
+        payload=b"value\n1\n",
+        source_sha256="a" * 64,
+    ) is None
+    assert db_session.query(IngestionHistoryHead).count() == 0
+
+
+def test_history_s3_configuration_does_not_fall_back_to_radar_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    boto3_module = ModuleType("boto3")
+    boto3_module.client = lambda _service, **kwargs: captured.update(kwargs) or object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "boto3", boto3_module)
+    monkeypatch.setattr(
+        history,
+        "get_settings",
+        lambda: SimpleNamespace(
+            ingestion_history_storage_backend="s3",
+            ingestion_history_s3_bucket="history-bucket",
+            ingestion_history_s3_endpoint_url="",
+            ingestion_history_s3_region="",
+            ingestion_history_s3_access_key_id="",
+            ingestion_history_s3_secret_access_key="",
+            ingestion_history_storage_prefix="versions",
+            radar_cvm_r2_bucket="radar-bucket",
+            radar_cvm_r2_endpoint_url="https://radar.invalid",
+            radar_cvm_r2_region="radar-region",
+            radar_cvm_r2_access_key_id="radar-key",
+            radar_cvm_r2_secret_access_key="radar-secret",
+        ),
+    )
+
+    store = history._artifact_store()
+
+    assert isinstance(store, S3VersionedArtifactStore)
+    assert captured == {
+        "endpoint_url": None,
+        "region_name": None,
+        "aws_access_key_id": None,
+        "aws_secret_access_key": None,
+    }
+
+
+def test_package_inventory_separates_observed_and_complete_heads(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    run = _run(db_session)
+    raw_version = history.record_history_rows(
+        db_session,
+        run=run,
+        member_name="cvm.csv",
+        row_kind="raw_csv",
+        rows=[{"value": "raw"}],
+        source_sha256="a" * 64,
+        contract_version="raw-csv-v1",
+        logical_file="annual.zip",
+    )
+    normalized_version = history.record_history_rows(
+        db_session,
+        run=run,
+        member_name="cvm.csv",
+        row_kind="unmapped-normalized",
+        rows=[{"value": "normalized"}],
+        source_sha256="a" * 64,
+        logical_file="annual.zip",
+    )
+    assert raw_version is not None and normalized_version is not None
+    assert not history.history_package_matches_source(
+        db_session,
+        tipo_fonte="dfp",
+        ano=2025,
+        logical_file="annual.zip",
+        source_sha256="a" * 64,
+    )
+
+    complete_package = history.record_history_package(
+        db_session,
+        run=run,
+        logical_file="annual.zip",
+        source_sha256="a" * 64,
+        members=(
+            history.HistoryPackageMemberInput(
+                member_name="cvm.csv",
+                sha256="b" * 64,
+                size_bytes=100,
+                header=["value"],
+                status="captured",
+                coverage_status="complete",
+                history_version_ids=(raw_version.id, normalized_version.id),
+            ),
+            history.HistoryPackageMemberInput(
+                member_name="unknown.bin",
+                sha256="c" * 64,
+                size_bytes=40,
+                header=None,
+                status="non_tabular",
+                coverage_status="complete",
+            ),
+            history.HistoryPackageMemberInput(
+                member_name="stable.txt",
+                sha256="1" * 64,
+                size_bytes=5,
+                header=None,
+                status="non_tabular",
+                coverage_status="complete",
+            ),
+        ),
+        complete=True,
+    )
+    db_session.commit()
+    assert complete_package is not None
+    assert history.history_package_matches_source(
+        db_session,
+        tipo_fonte="dfp",
+        ano=2025,
+        logical_file="annual.zip",
+        source_sha256="a" * 64,
+    )
+    package_members = history.list_history_package_members(db_session, complete_package.id)
+    assert package_members[0]["member_name"] == "cvm.csv"
+    assert set(package_members[0]["history_version_ids"]) == {str(raw_version.id), str(normalized_version.id)}
+
+    changed_package = history.record_history_package(
+        db_session,
+        run=_run(db_session),
+        logical_file="annual.zip",
+        source_sha256="e" * 64,
+        members=(
+            history.HistoryPackageMemberInput(
+                member_name="cvm.csv",
+                sha256="e" * 64,
+                size_bytes=120,
+                header=["value", "new_column"],
+                status="captured",
+                coverage_status="complete",
+            ),
+            history.HistoryPackageMemberInput(
+                member_name="new.bin",
+                sha256="f" * 64,
+                size_bytes=20,
+                header=None,
+                status="non_tabular",
+                coverage_status="complete",
+            ),
+            history.HistoryPackageMemberInput(
+                member_name="stable.txt",
+                sha256="1" * 64,
+                size_bytes=5,
+                header=None,
+                status="non_tabular",
+                coverage_status="complete",
+            ),
+        ),
+        complete=True,
+    )
+    db_session.commit()
+    assert changed_package is not None
+    assert changed_package.added_member_count == 1
+    assert changed_package.removed_member_count == 1
+    assert changed_package.updated_member_count == 1
+    assert changed_package.unchanged_member_count == 1
+
+    partial_package = history.record_history_package(
+        db_session,
+        run=_run(db_session),
+        logical_file="annual.zip",
+        source_sha256="d" * 64,
+        members=(
+            history.HistoryPackageMemberInput(
+                member_name="cvm.csv",
+                sha256="d" * 64,
+                size_bytes=10,
+                header=["value"],
+                status="partial",
+                coverage_status="partial",
+            ),
+        ),
+        complete=False,
+        coverage_message="truncated",
+    )
+    db_session.commit()
+    assert partial_package is not None
+    current = history.get_current_history_package(
+        db_session, tipo_fonte="dfp", ano=2025, logical_file="annual.zip"
+    )
+    observed = history.get_observed_history_package(
+        db_session, tipo_fonte="dfp", ano=2025, logical_file="annual.zip"
+    )
+    assert current is not None and current.id == changed_package.id
+    assert observed is not None and observed.id == partial_package.id
+    assert not history.history_package_matches_source(
+        db_session,
+        tipo_fonte="dfp",
+        ano=2025,
+        logical_file="annual.zip",
+        source_sha256="d" * 64,
+    )
+
+
+def test_hybrid_natural_key_and_content_fallback_share_a_stable_snapshot_strategy(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.services.ingestion.ipe import _ipe_history_key
+
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    run = IngestionRun(tipo_fonte="ipe", ano=2025, status="sucesso", phase="complete")
+    db_session.add(run)
+    db_session.flush()
+    values: list[dict[str, Any]] = [
+        {"protocolo_entrega": "P-1", "tipo": "IPE", "versao": 1, "subject": "one"},
+        {"protocolo_entrega": None, "tipo": "IPE", "versao": 1, "subject": "fallback"},
+        {"protocolo_entrega": None, "tipo": "IPE", "versao": 1, "subject": "fallback"},
+    ]
+
+    with history.HistoryWriter(
+        db_session,
+        run=run,
+        member_name="ipe_cia_aberta_2025.csv",
+        row_kind="ipe_documento",
+        source_sha256="e" * 64,
+        contract_version="ipe-normalized-v2",
+        natural_key_fn=_ipe_history_key,
+    ) as writer:
+        writer.write_rows(values)
+        version = _finalize(writer)
+    db_session.commit()
+    assert version is not None
+    assert version.identity_strategy == "natural_key_or_content_hash_multiset"
+
+    rows = list(history.iter_history_records(db_session, str(version.id), version.membro, limit=10)["items"])
+    assert len(rows) == 3
+    natural_row = next(row for row in rows if row["natural_key"].get("protocolo_entrega") == "P-1")
+    fallback_rows = [row for row in rows if "content_hash" in row["natural_key"]]
+    assert len(fallback_rows) == 2
+    assert len({row["identity_hash"] for row in fallback_rows}) == 1
+    assert fallback_rows[0]["identity_hash"] != natural_row["identity_hash"]
+
+    fallback_content_hash = hashlib.sha256(history._canonical_json(values[1]).encode()).hexdigest()
+    by_content = history.iter_history_records(
+        db_session,
+        str(version.id),
+        version.membro,
+        key_filter={"content_hash": fallback_content_hash},
+        limit=10,
+    )
+    assert len(by_content["items"]) == 2
+
+
+def test_partial_package_retry_can_publish_complete_version_for_same_run(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    run = _run(db_session)
+    partial_members = (
+        history.HistoryPackageMemberInput(
+            member_name="data.csv",
+            sha256=None,
+            size_bytes=None,
+            header=None,
+            status="failed",
+            coverage_status="partial",
+        ),
+    )
+    partial = history.record_history_package(
+        db_session,
+        run=run,
+        logical_file="annual.zip",
+        source_sha256="a" * 64,
+        members=partial_members,
+        complete=False,
+        coverage_message="temporary extraction failure",
+    )
+    db_session.commit()
+    assert partial is not None
+
+    complete_members = (
+        history.HistoryPackageMemberInput(
+            member_name="data.csv",
+            sha256="b" * 64,
+            size_bytes=20,
+            header=["id", "value"],
+            status="captured",
+            coverage_status="complete",
+        ),
+    )
+    complete = history.record_history_package(
+        db_session,
+        run=run,
+        logical_file="annual.zip",
+        source_sha256="a" * 64,
+        members=complete_members,
+        complete=True,
+    )
+    db_session.commit()
+    assert complete is not None and complete.id != partial.id
+    assert complete.coverage_status == "complete"
+    assert history.get_current_history_package(
+        db_session, tipo_fonte="dfp", ano=2025, logical_file="annual.zip"
+    ) == complete
+
+    replay = history.record_history_package(
+        db_session,
+        run=run,
+        logical_file="annual.zip",
+        source_sha256="a" * 64,
+        members=complete_members,
+        complete=True,
+    )
+    assert replay is not None and replay.id == complete.id
+
+
+def test_package_observation_bootstraps_from_complete_head_after_rollout(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    first_run = _run(db_session)
+    current = history.record_history_package(
+        db_session,
+        run=first_run,
+        logical_file="annual.zip",
+        source_sha256="a" * 64,
+        members=(),
+        complete=True,
+    )
+    assert current is not None
+    db_session.commit()
+
+    db_session.query(IngestionHistoryPackageObservation).delete(synchronize_session=False)
+    db_session.commit()
+    older_run = _run(db_session)
+    older_run.started_at = datetime(2020, 1, 1)
+    partial = history.record_history_package(
+        db_session,
+        run=older_run,
+        logical_file="annual.zip",
+        source_sha256="b" * 64,
+        members=(),
+        complete=False,
+    )
+    assert partial is not None
+    db_session.commit()
+
+    observed = history.get_observed_history_package(
+        db_session,
+        tipo_fonte="dfp",
+        ano=2025,
+        logical_file="annual.zip",
+    )
+    assert observed is not None and observed.id == current.id

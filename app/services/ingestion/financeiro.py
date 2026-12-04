@@ -1921,7 +1921,9 @@ def process_financeiro_member_direct_from_disk(
         duplicate_classifier.close()
         normalized_artifacts = {kind: writer.close() for kind, writer in normalized_writers.items()}
     member.row_count = total_rows
-    member_coverage_complete = contadores["rejeitados"] == rejected_before_member
+    member_coverage_complete = (
+        total_rows > 0 and bool(normalized_artifacts) and contadores["rejeitados"] == rejected_before_member
+    )
     for artifact in normalized_artifacts.values():
         record_phase_artifact(db, run_id=run_id, direction="output", artifact=artifact)
 
@@ -1984,7 +1986,15 @@ def process_financeiro_member_direct_from_disk(
         coverage_message=(
             None
             if member_coverage_complete
-            else "Linhas rejeitadas impedem provar cobertura completa deste membro."
+            else (
+                "Arquivo vazio nao comprova cobertura completa deste membro."
+                if total_rows == 0
+                else (
+                    "Nenhuma linha valida foi normalizada para este membro."
+                    if not normalized_artifacts
+                    else "Linhas rejeitadas impedem provar cobertura completa deste membro."
+                )
+            )
         ),
     )
 
@@ -2005,6 +2015,7 @@ def process_financeiro_member_direct_from_disk(
                 ano_origem=ano,
                 row_kinds=row_kinds,
                 normalized_artifact_uri=normalized_artifact_uri,
+                use_typed_staging=True,
             )
         contadores["reconciled_deleted"] = contadores.get("reconciled_deleted", 0) + reconciled_deleted
 
@@ -2399,11 +2410,6 @@ def _process_financeiro_member(
                 contadores=contadores,
                 chunk_size=chunk_size,
             )
-        purged_rows = clear_financeiro_stage_rows(db, ingestion_file_member_id=member.id)
-        typed_stage_rows_purged = quality_counters.get("typed_stage_rows_purged", 0)
-        quality_counters["typed_stage_rows_purged"] = (
-            (typed_stage_rows_purged if isinstance(typed_stage_rows_purged, int) else 0) + purged_rows
-        )
     for artifact in normalized_artifacts.values():
         record_phase_artifact(
             db,
@@ -2445,7 +2451,11 @@ def _process_financeiro_member(
             normalized_artifact=normalized_artifact,
         )
 
-    member_coverage_complete = contadores["rejeitados"] == rejected_before_member
+    member_coverage_complete = (
+        member.row_count > 0
+        and bool(normalized_artifacts)
+        and contadores["rejeitados"] == rejected_before_member
+    )
     _capture_financeiro_member_history(
         db,
         run=run,
@@ -2457,7 +2467,15 @@ def _process_financeiro_member(
         coverage_message=(
             None
             if member_coverage_complete
-            else "Linhas rejeitadas impedem provar cobertura completa deste membro."
+            else (
+                "Arquivo vazio nao comprova cobertura completa deste membro."
+                if member.row_count == 0
+                else (
+                    "Nenhuma linha valida foi normalizada para este membro."
+                    if not normalized_artifacts
+                    else "Linhas rejeitadas impedem provar cobertura completa deste membro."
+                )
+            )
         ),
     )
 
@@ -2478,8 +2496,16 @@ def _process_financeiro_member(
                 ano_origem=ano,
                 row_kinds=row_kinds,
                 normalized_artifact_uri=normalized_artifact_uri,
+                use_typed_staging=settings.ingestion_financeiro_typed_staging_enabled,
             )
         contadores["reconciled_deleted"] = contadores.get("reconciled_deleted", 0) + reconciled_deleted
+
+    if get_settings().ingestion_financeiro_typed_staging_enabled:
+        purged_rows = clear_financeiro_stage_rows(db, ingestion_file_member_id=member.id)
+        typed_stage_rows_purged = quality_counters.get("typed_stage_rows_purged", 0)
+        quality_counters["typed_stage_rows_purged"] = (
+            (typed_stage_rows_purged if isinstance(typed_stage_rows_purged, int) else 0) + purged_rows
+        )
 
     execucao_atual = db.get(ExecucaoSincronizacao, execucao_id)
     run_atual = db.get(IngestionRun, run_id)

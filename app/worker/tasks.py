@@ -1,7 +1,14 @@
+import csv
+import hashlib
 import logging
+import stat
 import uuid
-from collections.abc import Sequence
+import zipfile
+import zlib
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Any, Literal, cast
 
 import httpx
@@ -45,6 +52,218 @@ _STATUS_FINAL_EXECUCAO = {"sucesso", "sem_alteracao", "skipped", "falha", "cance
 
 def _resultado_cancelado(execucao_id: Any, message: str) -> dict[str, Any]:
     return {"execucao_id": str(execucao_id), "status": "cancelada", "message": message}
+
+
+@dataclass(frozen=True)
+class ZipMemberInventory:
+    member_name: str
+    sha256: str
+    size_bytes: int
+    compressed_size_bytes: int
+    header: list[str] | None
+    encoding: str | None
+    delimiter: str | None
+    tabular: bool
+
+
+def _zip_member_path_key(member_name: str, *, is_directory: bool) -> str:
+    if not member_name or "\\" in member_name or "\x00" in member_name:
+        raise ValueError("zip_member_path_invalid")
+    if member_name.startswith("/") or len(member_name) > 255:
+        raise ValueError("zip_member_path_invalid")
+
+    path = member_name[:-1] if is_directory and member_name.endswith("/") else member_name
+    parts = path.split("/")
+    if not path or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("zip_member_path_invalid")
+    if ":" in parts[0] or PurePosixPath(path).is_absolute():
+        raise ValueError("zip_member_path_invalid")
+    return "/".join(parts)
+
+
+def _zip_text_header(sample: bytes, *, suffix: str) -> tuple[list[str] | None, str | None, str | None, bool]:
+    if suffix not in {".csv", ".txt", ".tsv"}:
+        return None, None, None, False
+    if not sample:
+        encoding = "utf-8-sig"
+        return None, encoding, "\t" if suffix == ".tsv" else ";", suffix == ".csv"
+
+    try:
+        text = sample.decode("utf-8-sig")
+        encoding = "utf-8-sig"
+    except UnicodeDecodeError:
+        text = sample.decode("latin1")
+        encoding = "latin1"
+    lines = text.splitlines()
+    first_line = lines[0] if lines else ""
+    delimiters = (";", ",", "\t", "|")
+    delimiter = "\t" if suffix == ".tsv" else max(delimiters, key=first_line.count)
+    if suffix == ".csv" and first_line.count(delimiter) == 0:
+        delimiter = ";"
+    if suffix == ".txt" and first_line.count(delimiter) == 0:
+        return None, encoding, None, False
+    try:
+        header = next(csv.reader([first_line], delimiter=delimiter, strict=True), None)
+    except csv.Error:
+        return None, encoding, delimiter, False
+    if not header or (suffix == ".txt" and len(header) < 2):
+        return None, encoding, delimiter, suffix == ".csv"
+    return header, encoding, delimiter, True
+
+
+def _inspect_zip_inventory(zip_path: str) -> list[ZipMemberInventory]:
+    """Validate every ZIP entry and return complete file metadata before scheduling work."""
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            entries = archive.infolist()
+            seen: set[str] = set()
+            files: set[str] = set()
+            directories: set[str] = set()
+            paths: list[tuple[zipfile.ZipInfo, str, bool]] = []
+            for entry in entries:
+                mode = entry.external_attr >> 16
+                is_directory = entry.is_dir() or stat.S_ISDIR(mode)
+                if stat.S_ISLNK(mode):
+                    raise ValueError("zip_member_symlink_not_allowed")
+                path_key = _zip_member_path_key(entry.filename, is_directory=is_directory)
+                if path_key in seen:
+                    raise ValueError(f"zip_member_duplicate_name:{path_key}")
+                seen.add(path_key)
+                parts = path_key.split("/")
+                ancestors = {"/".join(parts[:index]) for index in range(1, len(parts))}
+                if is_directory:
+                    if path_key in files or any(path.startswith(path_key + "/") for path in files):
+                        raise ValueError(f"zip_member_path_collision:{path_key}")
+                    directories.add(path_key)
+                else:
+                    if path_key in directories or ancestors.intersection(files):
+                        raise ValueError(f"zip_member_path_collision:{path_key}")
+                    if any(directory.startswith(path_key + "/") for directory in directories):
+                        raise ValueError(f"zip_member_path_collision:{path_key}")
+                    files.add(path_key)
+                paths.append((entry, path_key, is_directory))
+
+            inventory: list[ZipMemberInventory] = []
+            for entry, path_key, is_directory in paths:
+                if is_directory:
+                    continue
+                digest = hashlib.sha256()
+                byte_count = 0
+                sample = bytearray()
+                with archive.open(entry, "r") as member_stream:
+                    while chunk := member_stream.read(1024 * 1024):
+                        digest.update(chunk)
+                        byte_count += len(chunk)
+                        if len(sample) < 65536:
+                            sample.extend(chunk[: 65536 - len(sample)])
+                if byte_count != entry.file_size:
+                    raise ValueError(f"zip_member_size_mismatch:{path_key}")
+                header, encoding, delimiter, tabular = _zip_text_header(
+                    bytes(sample), suffix=PurePosixPath(path_key).suffix.casefold()
+                )
+                inventory.append(
+                    ZipMemberInventory(
+                        member_name=path_key,
+                        sha256=digest.hexdigest(),
+                        size_bytes=byte_count,
+                        compressed_size_bytes=entry.compress_size,
+                        header=header,
+                        encoding=encoding,
+                        delimiter=delimiter,
+                        tabular=tabular,
+                    )
+                )
+            return inventory
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        EOFError,
+        NotImplementedError,
+        OSError,
+        RuntimeError,
+        zlib.error,
+    ) as exc:
+        raise ValueError("zip_archive_invalid_or_corrupt") from exc
+
+
+def _verify_prepared_checksum(*, artifact: str, expected: str | None, actual: str) -> None:
+    if not expected:
+        raise ValueError(f"{artifact}_sha256_missing_for_prepared_acquisition")
+    if expected != actual:
+        raise ValueError(f"{artifact}_sha256_mismatch_with_prepared_acquisition")
+
+
+def _capture_generic_tabular_member_history(
+    db: Any,
+    *,
+    run: Any,
+    member_name: str,
+    file_path: str,
+    source_sha256: str,
+    logical_file: str,
+    encoding: str,
+    delimiter: str,
+) -> Any:
+    from app.services.ingestion.history import HistoryWriter
+
+    def rows() -> Iterator[dict[str, Any]]:
+        with open(file_path, encoding=encoding, newline="") as file_obj:
+            reader = csv.reader(file_obj, delimiter=delimiter, strict=True)
+            header = next(reader, None)
+            if header is None:
+                return
+            yield {"record_type": "header", "fields": header}
+            for values in reader:
+                fields: dict[str, str] | list[str]
+                if len(values) == len(header) and len(set(header)) == len(header):
+                    fields = dict(zip(header, values, strict=True))
+                else:
+                    fields = values
+                yield {"record_type": "row", "fields": fields}
+
+    with HistoryWriter(
+        db,
+        run=run,
+        member_name=member_name,
+        row_kind="raw_csv",
+        source_sha256=source_sha256,
+        contract_version="raw-csv-v1",
+        logical_file=logical_file,
+    ) as writer:
+        try:
+            writer.write_rows(rows())
+        except (csv.Error, UnicodeError):
+            return writer.finalize(
+                complete=False,
+                coverage_message="generic_member_decode_or_csv_parse_failed",
+            )
+        return writer.finalize()
+
+
+def _member_has_complete_history_for_hash(
+    db: Any,
+    *,
+    tipo_fonte: str,
+    ano: int | None,
+    member_name: str,
+    source_sha256: str,
+) -> bool:
+    from app.models.ingestion import IngestionHistoryVersion
+
+    return (
+        db.scalar(
+            select(IngestionHistoryVersion.id)
+            .where(
+                IngestionHistoryVersion.tipo_fonte == tipo_fonte,
+                IngestionHistoryVersion.ano == ano,
+                IngestionHistoryVersion.membro == member_name,
+                IngestionHistoryVersion.source_sha256 == source_sha256,
+                IngestionHistoryVersion.coverage_status == "complete",
+            )
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def _capturar_na_fila(
@@ -1486,6 +1705,8 @@ def pre_processar_sincronizacao_zip(
 
     db = SessionLocal()
     settings = get_settings()
+    enabled_history_sources = getattr(settings, "ingestion_history_enabled_source_set", None)
+    history_capture_enabled = enabled_history_sources is None or tipo_fonte in enabled_history_sources
 
     tipo_formulario = tipo_fonte.upper()
     arquivo_zip = f"{tipo_fonte}_cia_aberta_{ano}.zip"
@@ -1566,10 +1787,34 @@ def pre_processar_sincronizacao_zip(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        if anterior is not None and not force_reimport:
+        hash_reuse_authorized = (
+            anterior is not None
+            and not force_reimport
+            and (
+                not history_capture_enabled
+                or _record_reused_zip_package_observation(
+                    db,
+                    run=run,
+                    tipo_fonte=tipo_fonte,
+                    ano=ano,
+                    logical_file=arquivo_zip,
+                    source_sha256=hash_arquivo,
+                )
+            )
+        )
+        if hash_reuse_authorized:
             execucao.status = "skipped"
             execucao.finalizada_em = datetime.now(UTC)
-            update_run_state(run, status="skipped", phase="complete", finished_at=datetime.now(UTC))
+            update_run_state(
+                run,
+                status="skipped",
+                phase="complete",
+                quality_summary={
+                    "skip_reason": "archive_sha256_reused",
+                    "matched_execution_id": str(anterior.id) if anterior is not None else None,
+                },
+                finished_at=datetime.now(UTC),
+            )
             db.commit()
 
             # Clean up disk
@@ -1580,6 +1825,15 @@ def pre_processar_sincronizacao_zip(
                 pass
 
             return {"execucao_id": str(execucao.id), "status": "skipped"}
+        if anterior is not None and not force_reimport and not hash_reuse_authorized:
+            _logger.info(
+                "ZIP %s/%s tem hash conhecido, mas sem pacote historico completo vigente; reprocessando",
+                tipo_fonte,
+                ano,
+            )
+
+        zip_inventory = _inspect_zip_inventory(str(zip_path))
+        inventory_by_name = {item.member_name: item for item in zip_inventory}
 
         existing_file = db.scalar(
             select(IngestionFile)
@@ -1601,6 +1855,26 @@ def pre_processar_sincronizacao_zip(
                 content_length_bytes=zip_path.stat().st_size,
                 is_zip=True,
             )
+
+        # Persist the complete validated inventory before selecting members for promotion.
+        for entry in zip_inventory:
+            register_member(
+                db,
+                ingestion_file=ingestion_file,
+                member_name=entry.member_name,
+                member_sha256=entry.sha256,
+                member_size_bytes=entry.size_bytes,
+                header=entry.header,
+                row_count=0,
+                encoding=entry.encoding,
+                delimiter=entry.delimiter or ";",
+                schema_status="inventory" if entry.tabular else "metadata_only",
+                schema_message=(
+                    "awaiting_member_classification"
+                    if entry.tabular
+                    else "non_tabular_member_inventory_only"
+                ),
+            )
         update_run_state(run, phase="stage")
         db.commit()
 
@@ -1608,9 +1882,7 @@ def pre_processar_sincronizacao_zip(
         from app.services.ingestion.source_registry import listar_datasets
         datasets = listar_datasets(tipo_fonte)
 
-        import zipfile
-        with zipfile.ZipFile(zip_path) as archive:
-            member_names = [n for n in archive.namelist() if n.endswith(".csv")]
+        member_names = [entry.member_name for entry in zip_inventory if entry.tabular]
 
         order_map = {item.render_member_name(ano=ano): idx for idx, item in enumerate(datasets)}
         ordered_members = sorted(member_names, key=lambda name: (order_map.get(name, 999), name))
@@ -1640,22 +1912,91 @@ def pre_processar_sincronizacao_zip(
             for item in datasets
             if item.status_suporte == "suportado"
         }
+        existing_children_by_name: dict[str, Any] = {}
+        existing_children = db.scalars(
+            select(ExecucaoSincronizacao)
+            .where(ExecucaoSincronizacao.parent_execucao_id == execucao.id)
+            .order_by(ExecucaoSincronizacao.iniciada_em.desc(), ExecucaoSincronizacao.id.desc())
+        ).all()
+        for previous_child in existing_children:
+            existing_children_by_name.setdefault(previous_child.arquivo, previous_child)
 
-        existing_children_by_name = {
-            c.arquivo: c
-            for c in db.scalars(
-                select(ExecucaoSincronizacao).where(
-                    ExecucaoSincronizacao.parent_execucao_id == execucao.id
+        for entry in zip_inventory:
+            if entry.tabular:
+                continue
+            # Binary attachments outside the tabular ingestion contract are deliberately metadata-only.
+            # Their archive/member SHA and size remain in the inventory; CSV/TXT data is captured below.
+            child_exec = existing_children_by_name.get(entry.member_name)
+            if child_exec is None:
+                child_exec = ExecucaoSincronizacao(
+                    parent_execucao_id=execucao.id,
+                    tipo_execucao="arquivo_membro",
+                    tipo_fonte=tipo_fonte,
+                    ano=ano,
+                    arquivo=entry.member_name,
+                    url=url,
+                    status="skipped",
+                    hash_arquivo=entry.sha256,
+                    finalizada_em=datetime.now(UTC),
                 )
-            ).all()
-        }
+                db.add(child_exec)
+                db.flush()
+                existing_children_by_name[entry.member_name] = child_exec
+            else:
+                child_exec.status = "skipped"
+                child_exec.hash_arquivo = entry.sha256
+                child_exec.finalizada_em = datetime.now(UTC)
+                child_exec.mensagem_erro = None
+
+            existing_child_run = db.scalar(
+                select(IngestionRun)
+                .where(IngestionRun.execucao_sincronizacao_id == child_exec.id)
+                .order_by(IngestionRun.created_at.desc())
+                .limit(1)
+            )
+            if existing_child_run is None:
+                non_tabular_run = create_run(
+                    db,
+                    tipo_fonte=tipo_fonte,
+                    ano=ano,
+                    execucao_sincronizacao_id=child_exec.id,
+                    status="skipped",
+                    phase="complete",
+                    message="non_tabular_inventory_only",
+                    quality_summary={"skip_reason": "non_tabular_inventory_only"},
+                )
+                non_tabular_run.finished_at = datetime.now(UTC)
+            else:
+                update_run_state(
+                    existing_child_run,
+                    status="skipped",
+                    phase="complete",
+                    message="non_tabular_inventory_only",
+                    quality_summary={"skip_reason": "non_tabular_inventory_only"},
+                    finished_at=datetime.now(UTC),
+                )
 
         for member_name in ordered_members:
+            inventory_entry = inventory_by_name[member_name]
             # Extract to disk
             extracted_path = extract_zip_member(str(zip_path), member_name, str(extracted_dir))
             member_hash = compute_file_sha256(extracted_path)
             member_size = Path(extracted_path).stat().st_size
+            if member_hash != inventory_entry.sha256 or member_size != inventory_entry.size_bytes:
+                raise ValueError(f"zip_member_changed_after_inventory:{member_name}")
             member_payload = Path(extracted_path).read_bytes()
+
+            if member_name not in supported_member_names and inventory_entry.header is not None:
+                _capture_generic_tabular_member_history(
+                    db,
+                    run=run,
+                    member_name=member_name,
+                    file_path=extracted_path,
+                    source_sha256=inventory_entry.sha256,
+                    logical_file=arquivo_zip,
+                    encoding=inventory_entry.encoding or "latin1",
+                    delimiter=inventory_entry.delimiter or ";",
+                )
 
             existing_child = existing_children_by_name.get(member_name)
             if existing_child is not None and existing_child.status in {
@@ -1663,13 +2004,47 @@ def pre_processar_sincronizacao_zip(
                 "sucesso_com_alerta",
                 "sem_alteracao",
                 "skipped",
-            }:
+            } and (
+                not history_capture_enabled
+                or _member_has_complete_history_for_hash(
+                    db,
+                    tipo_fonte=tipo_fonte,
+                    ano=ano,
+                    member_name=member_name,
+                    source_sha256=member_hash,
+                )
+            ):
                 save_member_payload(db, existing_child.id, member_payload, member_name=member_name)
                 db.flush()
                 continue
+            if existing_child is not None and existing_child.status in {
+                "sucesso",
+                "sucesso_com_alerta",
+                "sem_alteracao",
+                "skipped",
+            }:
+                _logger.info(
+                    "Membro %s/%s ja teve execucao terminal, mas seu historico SHA esta incompleto; reprocessando",
+                    tipo_fonte,
+                    member_name,
+                )
 
             # Check if supported
             if member_name not in supported_member_names:
+                if inventory_entry.header is not None and inventory_entry.encoding and inventory_entry.delimiter:
+                    generic_header = get_csv_header(
+                        extracted_path,
+                        inventory_entry.encoding,
+                        inventory_entry.delimiter,
+                    )
+                    generic_row_count = count_csv_rows(
+                        extracted_path,
+                        inventory_entry.encoding,
+                        inventory_entry.delimiter,
+                    )
+                else:
+                    generic_header = None
+                    generic_row_count = 0
                 if existing_child is not None:
                     child_exec = existing_child
                     child_exec.status = "skipped"
@@ -1720,10 +2095,16 @@ def pre_processar_sincronizacao_zip(
                     member_name=member_name,
                     member_sha256=member_hash,
                     member_size_bytes=member_size,
-                    header=None,
-                    row_count=0,
-                    encoding=None,
-                    schema_status="ok",
+                    header=generic_header,
+                    row_count=generic_row_count,
+                    encoding=inventory_entry.encoding,
+                    delimiter=inventory_entry.delimiter or ";",
+                    schema_status="ok" if inventory_entry.tabular else "metadata_only",
+                    schema_message=(
+                        "generic_tabular_history_only"
+                        if inventory_entry.tabular
+                        else "non_tabular_member_inventory_only"
+                    ),
                 )
                 save_member_payload(db, child_exec.id, member_payload, member_name=member_name)
                 record_phase_artifact(
@@ -1748,7 +2129,17 @@ def pre_processar_sincronizacao_zip(
                 member_sha256=member_hash,
                 current_run_id=run.id,
             )
-            if reusable_match is not None and not force_reimport:
+            reusable_member_history_complete = (
+                not history_capture_enabled
+                or _member_has_complete_history_for_hash(
+                    db,
+                    tipo_fonte=tipo_fonte,
+                    ano=ano,
+                    member_name=member_name,
+                    source_sha256=member_hash,
+                )
+            )
+            if reusable_match is not None and not force_reimport and reusable_member_history_complete:
                 if existing_child is not None:
                     child_exec = existing_child
                     child_exec.status = "skipped"
@@ -1802,17 +2193,6 @@ def pre_processar_sincronizacao_zip(
                         quality_summary=skip_quality,
                     )
                     run_created.finished_at = datetime.now(UTC)
-                register_member(
-                    db,
-                    ingestion_file=ingestion_file,
-                    member_name=member_name,
-                    member_sha256=member_hash,
-                    member_size_bytes=member_size,
-                    header=None,
-                    row_count=0,
-                    encoding=None,
-                    schema_status="ok",
-                )
                 save_member_payload(db, child_exec.id, member_payload, member_name=member_name)
                 record_phase_artifact(
                     db,
@@ -1826,6 +2206,12 @@ def pre_processar_sincronizacao_zip(
                 )
                 db.flush()
                 continue
+            if reusable_match is not None and not force_reimport and not reusable_member_history_complete:
+                _logger.info(
+                    "Membro %s/%s tem hash conhecido sem historico completo para esse SHA; reprocessando",
+                    tipo_fonte,
+                    member_name,
+                )
 
             if existing_child is not None:
                 child_exec = existing_child
@@ -2242,8 +2628,19 @@ def sincronizar_member_internal(
                 )
             except ValueError:
                 zip_path = zip_dir / parent_execucao.arquivo
+                downloaded_zip_sha256 = None
                 if not zip_path.exists():
-                    download_file_to_disk(parent_execucao.url, str(zip_path), timeout=300)
+                    downloaded_zip_sha256 = download_file_to_disk(
+                        parent_execucao.url,
+                        str(zip_path),
+                        timeout=300,
+                    )
+                actual_zip_sha256 = downloaded_zip_sha256 or compute_file_sha256(str(zip_path))
+                _verify_prepared_checksum(
+                    artifact="parent_zip",
+                    expected=parent_execucao.hash_arquivo,
+                    actual=actual_zip_sha256,
+                )
                 extract_zip_member(str(zip_path), member_name, str(zip_dir / "extracted"))
         if input_artifact is None:
             input_artifact = build_artifact_metadata(
@@ -2257,6 +2654,12 @@ def sincronizar_member_internal(
         encoding, delimiter = detect_encoding_and_delimiter(str(member_path))
         member_sha256 = compute_file_sha256(str(member_path))
         member_size = member_path.stat().st_size
+        if execucao.hash_arquivo is not None:
+            _verify_prepared_checksum(
+                artifact="member",
+                expected=execucao.hash_arquivo,
+                actual=member_sha256,
+            )
 
         row_kind = get_row_kind(tipo_fonte, ano, member_name)
         reconcile_required = False
@@ -2667,6 +3070,215 @@ def _resumir_falhas_membros(
     )
 
 
+def _build_zip_history_package_inputs(
+    db: Any,
+    *,
+    ingestion_file: Any,
+    parent_run: Any,
+    children: Sequence[Any],
+    child_run_map: dict[Any, Any],
+    datasets: Sequence[Any],
+    parent_status: str,
+    ano: int | None,
+) -> tuple[list[Any], bool, str | None]:
+    """Assemble the exact archive inventory and link captured row-kind versions."""
+    from sqlalchemy import select
+
+    from app.models.ingestion import IngestionFileMember, IngestionHistoryVersion
+    from app.services.ingestion.history import HistoryPackageMemberInput
+
+    members = db.scalars(
+        select(IngestionFileMember)
+        .where(IngestionFileMember.ingestion_file_id == ingestion_file.id)
+        .order_by(IngestionFileMember.member_name)
+    ).all()
+    children_by_name: dict[str, Any] = {}
+    for child in children:
+        children_by_name.setdefault(child.arquivo, child)
+    current_run_ids = {parent_run.id}
+    for mapped_child_run in child_run_map.values():
+        if mapped_child_run is not None:
+            current_run_ids.add(mapped_child_run.id)
+
+    declared_datasets = {
+        dataset.render_member_name(ano=ano): dataset
+        for dataset in datasets
+    }
+    present_names = {member.member_name for member in members}
+    package_members: list[Any] = []
+    complete = parent_status == "sucesso"
+    incomplete_reasons: list[str] = []
+
+    for member in members:
+        child = children_by_name.get(member.member_name)
+        child_run = None if child is None else child_run_map.get(child.id)
+        if member.schema_status == "metadata_only":
+            dataset = declared_datasets.get(member.member_name)
+            if dataset is not None and dataset.obrigatorio:
+                complete = False
+                incomplete_reasons.append(f"required_member_not_tabular:{member.member_name}")
+            package_members.append(
+                HistoryPackageMemberInput(
+                    member_name=member.member_name,
+                    sha256=member.member_sha256,
+                    size_bytes=member.member_size_bytes,
+                    header=member.header,
+                    status="metadata_only",
+                    coverage_status="metadata_only",
+                )
+            )
+            continue
+
+        history_versions = db.scalars(
+            select(IngestionHistoryVersion)
+            .where(
+                IngestionHistoryVersion.tipo_fonte == parent_run.tipo_fonte,
+                IngestionHistoryVersion.ano == parent_run.ano,
+                IngestionHistoryVersion.membro == member.member_name,
+                IngestionHistoryVersion.source_sha256 == member.member_sha256,
+            )
+            .order_by(IngestionHistoryVersion.created_at.desc())
+        ).all()
+        versions_by_contract: dict[tuple[str | None, str], list[Any]] = {}
+        for version in history_versions:
+            versions_by_contract.setdefault(
+                (version.row_kind, version.contract_version), []
+            ).append(version)
+
+        selected_version_ids: set[Any] = set()
+        contract_coverage: list[bool] = []
+        current_versions_found = False
+        for versions in versions_by_contract.values():
+            current_versions = [
+                version for version in versions if version.ingestion_run_id in current_run_ids
+            ]
+            current_versions_found = current_versions_found or bool(current_versions)
+            selected_version_ids.update(version.id for version in current_versions)
+            current_complete = any(version.coverage_status == "complete" for version in current_versions)
+            previous_complete = next(
+                (
+                    version
+                    for version in versions
+                    if version.ingestion_run_id not in current_run_ids
+                    and version.coverage_status == "complete"
+                ),
+                None,
+            )
+            if not current_versions and previous_complete is None:
+                continue
+            if previous_complete is not None and not current_complete:
+                selected_version_ids.add(previous_complete.id)
+            contract_coverage.append(current_complete or previous_complete is not None)
+
+        has_complete_history = bool(contract_coverage) and all(contract_coverage)
+        if not has_complete_history:
+            complete = False
+            incomplete_reasons.append(f"history_incomplete:{member.member_name}")
+        was_reused = (
+            not current_versions_found
+            or (child_run is not None and (child_run.quality_summary or {}).get("skip_reason") == "member_sha256_reused")
+        )
+        child_failed = child is not None and child.status in {"falha", "quality_fail", "cancelada"}
+        package_members.append(
+            HistoryPackageMemberInput(
+                member_name=member.member_name,
+                sha256=member.member_sha256,
+                size_bytes=member.member_size_bytes,
+                header=member.header,
+                status=(
+                    "failed" if child_failed
+                    else "reused" if was_reused and has_complete_history
+                    else "processed" if has_complete_history
+                    else "partial" if selected_version_ids
+                    else "unavailable"
+                ),
+                coverage_status="complete" if has_complete_history else "partial",
+                history_version_ids=tuple(sorted(selected_version_ids, key=str)),
+            )
+        )
+
+    for member_name, dataset in declared_datasets.items():
+        if member_name in present_names:
+            continue
+        is_required = bool(dataset.obrigatorio)
+        package_members.append(
+            HistoryPackageMemberInput(
+                member_name=member_name,
+                sha256=None,
+                size_bytes=None,
+                header=None,
+                status="missing_required" if is_required else "absent_optional",
+                coverage_status="partial" if is_required else "not_present",
+            )
+        )
+        if is_required:
+            complete = False
+            incomplete_reasons.append(f"missing_required:{member_name}")
+
+    if not complete and not incomplete_reasons:
+        incomplete_reasons.append(f"parent_status:{parent_status}")
+    coverage_message = None if complete else ";".join(sorted(set(incomplete_reasons)))
+    return package_members, complete, coverage_message
+
+
+def _record_reused_zip_package_observation(
+    db: Any,
+    *,
+    run: Any,
+    tipo_fonte: str,
+    ano: int | None,
+    logical_file: str,
+    source_sha256: str,
+) -> bool:
+    """Observe a byte-identical complete package before authorizing hash-based skip."""
+    from app.services.ingestion.history import (
+        HistoryPackageMemberInput,
+        get_current_history_package,
+        history_package_matches_source,
+        list_history_package_members,
+        record_history_package,
+    )
+
+    if not history_package_matches_source(
+        db,
+        tipo_fonte=tipo_fonte,
+        ano=ano,
+        logical_file=logical_file,
+        source_sha256=source_sha256,
+    ):
+        return False
+    current_package = get_current_history_package(
+        db,
+        tipo_fonte=tipo_fonte,
+        ano=ano,
+        logical_file=logical_file,
+    )
+    if current_package is None:
+        return False
+    members = [
+        HistoryPackageMemberInput(
+            member_name=member["member_name"],
+            sha256=member["sha256"],
+            size_bytes=member["size_bytes"],
+            header=member["header"],
+            status=member["status"],
+            coverage_status=member["coverage_status"],
+            history_version_ids=tuple(uuid.UUID(item) for item in member["history_version_ids"]),
+        )
+        for member in list_history_package_members(db, current_package.id)
+    ]
+    record_history_package(
+        db,
+        run=run,
+        logical_file=logical_file,
+        source_sha256=source_sha256,
+        members=members,
+        complete=True,
+        coverage_message=current_package.coverage_message,
+    )
+    return True
+
+
 @celery_app.task(bind=True, name="app.worker.tasks.finalizar_sincronizacao_zip_task", **_RETRY_KWARGS)  # type: ignore[untyped-decorator]
 def finalizar_sincronizacao_zip_task(
     self: Any,
@@ -2710,6 +3322,7 @@ def finalizar_sincronizacao_zip_task(
         children = db.scalars(
             select(ExecucaoSincronizacao)
             .where(ExecucaoSincronizacao.parent_execucao_id == parent_uuid)
+            .order_by(ExecucaoSincronizacao.iniciada_em.desc(), ExecucaoSincronizacao.id.desc())
         ).all()
 
         total_lidas = sum(c.total_linhas_lidas or 0 for c in children)
@@ -2750,21 +3363,25 @@ def finalizar_sincronizacao_zip_task(
             execucao.mensagem_erro = message
         execucao.finalizada_em = datetime.now(UTC)
 
-        child_run_map = {
-            child_run.execucao_sincronizacao_id: child_run
-            for child_run in db.scalars(
-                select(IngestionRun).where(
-                    IngestionRun.execucao_sincronizacao_id.in_([child.id for child in children])
-                )
+        child_run_map: dict[Any, Any] = {}
+        if children:
+            child_runs = db.scalars(
+                select(IngestionRun)
+                .where(IngestionRun.execucao_sincronizacao_id.in_([child.id for child in children]))
+                .order_by(IngestionRun.created_at.desc(), IngestionRun.id.desc())
             ).all()
-        }
+            for child_run_candidate in child_runs:
+                child_run_map.setdefault(
+                    child_run_candidate.execucao_sincronizacao_id,
+                    child_run_candidate,
+                )
         members_reused_from_previous = 0
         members_reused_from_failed_parent = 0
         for child in children:
-            child_run = child_run_map.get(child.id)
-            if child_run is None:
+            member_child_run = child_run_map.get(child.id)
+            if member_child_run is None:
                 continue
-            child_quality = child_run.quality_summary or {}
+            child_quality = member_child_run.quality_summary or {}
             if child_quality.get("skip_reason") != "member_sha256_reused":
                 continue
             members_reused_from_previous += 1
@@ -2813,15 +3430,37 @@ def finalizar_sincronizacao_zip_task(
 
         from app.models.ingestion import IngestionFileMember
 
-        parent_run = db.scalar(
-            select(IngestionRun).where(IngestionRun.execucao_sincronizacao_id == execucao.id)
-        )
+        parent_run = run
         if parent_run is not None:
             ingestion_file = db.scalar(
                 select(IngestionFile)
                 .where(IngestionFile.ingestion_run_id == parent_run.id)
             )
             if ingestion_file is not None:
+                from app.services.ingestion.history import record_history_package
+                from app.services.ingestion.source_registry import listar_datasets
+
+                package_members, package_complete, coverage_message = _build_zip_history_package_inputs(
+                    db,
+                    ingestion_file=ingestion_file,
+                    parent_run=parent_run,
+                    children=children,
+                    child_run_map=child_run_map,
+                    datasets=listar_datasets(execucao.tipo_fonte),
+                    parent_status=parent_status,
+                    ano=execucao.ano,
+                )
+                if execucao.hash_arquivo:
+                    record_history_package(
+                        db,
+                        run=parent_run,
+                        logical_file=execucao.arquivo,
+                        source_sha256=execucao.hash_arquivo,
+                        members=package_members,
+                        complete=package_complete,
+                        coverage_message=coverage_message,
+                    )
+
                 members = db.scalars(
                     select(IngestionFileMember).where(IngestionFileMember.ingestion_file_id == ingestion_file.id)
                 ).all()

@@ -8,10 +8,18 @@ from app.services.financeiro_mapas import arquivos_demonstracao
 FonteChave = Literal["cadastro", "dfp", "itr", "fre", "fca", "ipe", "cgvn", "vlmo", "fii"]
 TipoDistribuicao = Literal["csv_unico", "zip_anual"]
 StatusSuporte = Literal["suportado", "pendente_mapeamento"]
-EstrategiaIdentidadeHistorico = Literal["natural_key", "content_hash_multiset"]
+EstrategiaIdentidadeHistorico = Literal[
+    "natural_key",
+    "content_hash_multiset",
+    "natural_key_or_content_hash_multiset",
+]
 ProjecaoHistorico = Literal["normalized_values", "raw_csv_cells", "raw_text_fields"]
 EvidenciaCoberturaHistorico = Literal["all_source_rows_valid", "all_source_rows_decoded"]
-PoliticaVariantesHistorico = Literal["group_by_identity_without_positional_pairing", "preserve_content_occurrences"]
+PoliticaVariantesHistorico = Literal[
+    "group_by_identity_without_positional_pairing",
+    "preserve_content_occurrences",
+    "natural_key_or_content_occurrences",
+]
 PoliticaAusenciaHistorico = Literal["infer_removed_only_with_complete_coverage"]
 PoliticaVazioHistorico = Literal["partial", "complete"]
 OrigemPoliticaHistorico = Literal[
@@ -110,11 +118,11 @@ def _politica_historico(
 _POLITICAS_CHAVE_NATURAL_HISTORICO: dict[str, PoliticaHistoricoDataset] = {
     "cadastro_registro_cvm": _politica_historico(
         estrategia="natural_key",
-        contrato_chave="cadastro.fonte_cadastro_codigo_cvm_ou_cnpj_origem",
-        campos_chave=("fonte_cadastro", "codigo_cvm", "cnpj_companhia"),
+        contrato_chave="cadastro.fonte_codigo_cvm_ou_cnpj_origem-v2",
+        campos_chave=("fonte_cadastro", "codigo_cvm", "cnpj_companhia_origem"),
         projecao="normalized_values",
         variantes="group_by_identity_without_positional_pairing",
-        versao="cadastro-normalized-v1",
+        versao="cadastro-normalized-v2",
         origem="dataset_contract",
     ),
     "dfp_documento": _politica_historico(
@@ -221,6 +229,24 @@ _POLITICAS_CHAVE_NATURAL_HISTORICO: dict[str, PoliticaHistoricoDataset] = {
         versao="fca-normalized-v1",
         origem="dataset_contract",
     ),
+    "ipe_documento": _politica_historico(
+        estrategia="natural_key_or_content_hash_multiset",
+        contrato_chave="ipe.protocolo_tipo_versao-or-content-v1",
+        campos_chave=("protocolo_entrega", "tipo", "versao"),
+        projecao="normalized_values",
+        variantes="natural_key_or_content_occurrences",
+        versao="ipe-normalized-v2",
+        origem="dataset_contract",
+    ),
+    "vlmo_documento": _politica_historico(
+        estrategia="natural_key_or_content_hash_multiset",
+        contrato_chave="vlmo.protocolo_versao-or-content-v1",
+        campos_chave=("protocolo_entrega", "versao"),
+        projecao="normalized_values",
+        variantes="natural_key_or_content_occurrences",
+        versao="vlmo-normalized-v2",
+        origem="dataset_contract",
+    ),
     "cgvn_documento": _politica_historico(
         estrategia="natural_key",
         contrato_chave="cgvn.documento-v1",
@@ -281,7 +307,7 @@ def _versao_historico_por_row_kind(row_kind: str | None, normalizador: str | Non
         ("vlmo_", "vlmo-normalized-v1"),
         ("cgvn_", "cgvn-normalized-v1"),
         ("fii_", "fii-informe-v2"),
-        ("cadastro_", "cadastro-normalized-v1"),
+        ("cadastro_", "cadastro-normalized-v2"),
     ):
         if row_kind.startswith(prefix):
             return version
@@ -338,9 +364,9 @@ _POLITICAS_AUXILIARES_HISTORICO: tuple[RegistroPoliticaHistorico, ...] = (
     RegistroPoliticaHistorico(
         "isin", "isin_referencias", "NUMERACA.TXT", "isin_referencia", True,
         _politica_historico(
-            estrategia="natural_key", contrato_chave="isin.codigo_isin-v1", campos_chave=("codigo_isin",),
+            estrategia="natural_key", contrato_chave="isin.codigo_isin_cnpj-v1", campos_chave=("codigo_isin",),
             projecao="normalized_values", variantes="group_by_identity_without_positional_pairing",
-            versao="isin-normalized-v1", origem="auxiliary_contract",
+            versao="isin-effective-projection-v1", origem="auxiliary_contract",
         ),
     ),
 )

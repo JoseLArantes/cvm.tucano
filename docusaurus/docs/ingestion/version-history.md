@@ -21,6 +21,8 @@ Cada entrada de `source_registry` resolve uma política de histórico com estrat
 
 O fallback de conteúdo compara ocorrências de valores canônicos e preserva duplicatas sem pareá-las por posição. A ausência de registro só significa retirada quando a captura tem cobertura completa. O fallback de arquivo vazio é parcial e não pode avançar o head nem autorizar retirada. Membros desconhecidos encontrados no inventário são capturados como CSV genérico, sem receber uma identidade de negócio inventada.
 
+Alguns adapters declaram `natural_key_or_content_hash_multiset`: no IPE, a identidade é `protocolo_entrega + tipo + versao`; no VLMO documental, é `protocolo_entrega + versao`. O protocolo é usado somente quando está presente. Sem ele, a linha recebe identidade por conteúdo e ocorrências, em um namespace separado da chave natural. Assunto, link, posição da linha e `row_fingerprint` não compõem essas identidades.
+
 As duas entregas globais do CADASTRO (`cad_cia_aberta.csv` e `cad_cia_estrang.csv`) fazem parte do catálogo sem ano. `EMISSOR.txt` e `NUMERACA.TXT` do ISIN são entradas auxiliares do catálogo histórico, com versões brutas e projeções normalizadas; elas não são fontes CVM agendáveis.
 
 Campos ausentes são diferentes de campos presentes com `null`. Em `changed_fields`, a ausência aparece como `{"$missing": true}` no lado que não tinha o campo. Valores decimais preservam sua representação textual e a ordem de listas é significativa; valores de coleções `set` são ordenados para produzir uma representação determinística.
@@ -33,7 +35,7 @@ Uma versão `complete` prova que o escopo foi capturado integralmente e pode ser
 
 Cada versão é imutável. O head é um ponteiro atualizado na mesma transação SQL que publica a versão. Uma mudança de contrato começa uma nova base comparável quando o arquivo é reprocessado; como os bytes do arquivo podem continuar iguais, solicite uma reimportação forçada para aplicar um novo contrato a um arquivo que seria ignorado pela deduplicação. Versões de contratos ou estratégias de identidade diferentes não podem ser comparadas automaticamente. Artefatos são comprimidos e endereçados por SHA-256, permitindo reutilizar o mesmo objeto quando o conteúdo é idêntico.
 
-O pipeline grava linhas em lotes e usa SQLite temporário em disco para preparar e ordenar snapshots, reduzindo o uso de memória proporcional ao tamanho do arquivo. O artefato é escrito antes do commit SQL; uma falha de transação pode deixar um objeto sem referência, embora uma repetição do mesmo conteúdo reutilize o mesmo endereço. O coletor automático desses objetos ainda não faz parte do fluxo.
+O pipeline grava linhas em lotes e usa SQLite temporário em disco para preparar e ordenar snapshots, reduzindo o uso de memória proporcional ao tamanho do arquivo. No backend S3, cada camada e manifesto é lido de volta após o upload e validado por SHA-256 e tamanho antes da transação que publica a referência. Uma falha posterior de transação pode deixar um objeto sem referência, embora uma repetição do mesmo conteúdo reutilize o mesmo endereço. O coletor automático desses objetos ainda não faz parte do fluxo.
 
 ## Primeira captura após ativação
 
@@ -47,40 +49,63 @@ No Docker Compose, use armazenamento local compartilhado entre API e workers:
 
 ```dotenv
 INGESTION_HISTORY_STORAGE_BACKEND=local
+INGESTION_HISTORY_ENABLED_SOURCES=cadastro,isin,dfp,itr,fre,fca,ipe,vlmo,cgvn,fii
 INGESTION_HISTORY_STORAGE_PREFIX=ingestion-history/
 ```
 
 O padrão grava em `STORAGE_DIR/ingestion-history`. No Compose do projeto, os containers montam o workspace em `/app`, portanto compartilham esse diretório. Em outros ambientes com mais de um pod, armazenamento local só é válido se todos os pods enxergarem o mesmo volume persistente.
 
-O chart Helm usa `INGESTION_HISTORY_STORAGE_BACKEND=s3` e o prefixo `ingestion-history/`. Com as configurações atuais, o cliente reutiliza endpoint, bucket, região e credenciais já fornecidos por `RADAR_CVM_R2_*`; o prefixo separa os objetos do Radar. Pode-se configurar um bucket e credenciais próprios com:
+No Helm, o histórico fica inicialmente desabilitado: `INGESTION_HISTORY_ENABLED_SOURCES` é vazio até que o backend durável tenha sido validado. O chart usa S3 compatível e exige bucket dedicado; não reutiliza bucket, endpoint ou credenciais do Radar. Ative primeiro o grupo `cadastro,isin`, depois `dfp,itr` e por fim `fre,fca,ipe,vlmo,cgvn,fii`:
 
-```dotenv
-INGESTION_HISTORY_STORAGE_BACKEND=s3
-INGESTION_HISTORY_STORAGE_PREFIX=ingestion-history/
-INGESTION_HISTORY_S3_ENDPOINT_URL=https://s3.example.com
-INGESTION_HISTORY_S3_BUCKET=cvm-ingestion-history
-INGESTION_HISTORY_S3_REGION=auto
-INGESTION_HISTORY_S3_ACCESS_KEY_ID=<credencial via secret manager>
-INGESTION_HISTORY_S3_SECRET_ACCESS_KEY=<credencial via secret manager>
+```yaml
+env:
+  INGESTION_HISTORY_STORAGE_BACKEND: s3
+  INGESTION_HISTORY_ENABLED_SOURCES: cadastro,isin
+  INGESTION_HISTORY_STORAGE_PREFIX: ingestion-history/
+  INGESTION_HISTORY_S3_ENDPOINT_URL: https://s3.example.com
+  INGESTION_HISTORY_S3_BUCKET: cvm-ingestion-history
+  INGESTION_HISTORY_S3_REGION: auto
+secretEnv:
+  INGESTION_HISTORY_S3_ACCESS_KEY_ID:
+    secretName: cvm-history-storage
+    secretKey: access-key-id
+  INGESTION_HISTORY_S3_SECRET_ACCESS_KEY:
+    secretName: cvm-history-storage
+    secretKey: secret-access-key
 ```
 
-Coloque as credenciais em Secrets, nunca em `values.yaml` ou em um ConfigMap. API, workers de ingestão e workers de controle precisam receber a mesma configuração. O container também precisa de espaço temporário local para gerar o SQLite e o JSONL antes do upload.
+Crie o Secret `cvm-history-storage` antes do deploy e coloque as credenciais somente nele, nunca em `values.yaml` ou ConfigMap. API, todos os workers, scheduler e job de migração recebem a configuração comum. Se usar credenciais do provedor por identidade de workload, mantenha-as isoladas das credenciais do Radar. O chart rejeita a ativação S3 sem bucket dedicado e o modo local sem PVC compartilhado. O container também precisa de espaço temporário local para gerar o SQLite e o JSONL antes do upload.
 
-Antes do deploy, aplique a migration `20261204_001` com `alembic upgrade head`. Para reversão da aplicação, mantenha as tabelas e os objetos históricos; a migration é aditiva e os dados capturados não devem ser removidos.
+Para ativar o próximo grupo, altere somente a lista de fontes, preservando backend, bucket e Secret. O valor vazio desliga a captura sem apagar as versões já publicadas; APIs continuam permitindo consulta a versões existentes. O código local usa todas as fontes por padrão, e Compose permite limitar a mesma lista para reproduzir o rollout. Habilite os dois valores `cadastro,isin` no primeiro grupo, pois ISIN possui uma execução própria embora pertença ao mesmo grupo operacional.
+
+Antes do deploy, aplique as migrations atuais com `alembic upgrade head` (ou habilite o Job de migration do chart). Para reversão da aplicação, mantenha as tabelas e os objetos históricos; as migrations são aditivas e os dados capturados não devem ser removidos.
 
 ## Endpoints
 
-Todos os endpoints abaixo exigem token administrativo. `GET /ingestion/historico/versoes` lista versões e aceita `file_id`, `run_id`, `sha256`, `cursor` e `limit` (máximo 200). `GET /ingestion/historico/versoes/{version_id}` retorna o manifesto. Use o `row_kind` do manifesto para distinguir uma representação normalizada de `raw_csv` ou `raw_text`.
+Todos os endpoints abaixo exigem token administrativo. `GET /ingestion/historico/versoes` lista versões de membro e pacote, discriminadas por `resource_type`, e aceita `file_id`, `run_id`, `sha256`, `cursor` e `limit` (máximo 200). Para pacotes, a listagem contém contagens e `inventory_included=false`; `GET /ingestion/historico/versoes/{version_id}` retorna o manifesto detalhado. Use o `row_kind` do manifesto de membro para distinguir uma representação normalizada de `raw_csv` ou `raw_text`.
 
-`GET /ingestion/historico/versoes/{version_id}/registros` consulta os valores da versão, com `cursor`, `limit` (máximo 500) e filtro JSON `key`. `member_name` pode ser omitido porque a versão já identifica o member.
+`GET /ingestion/historico/versoes/{version_id}/registros` consulta os valores de uma projeção de membro, com `cursor`, `limit` (máximo 500) e filtro JSON `key`. O ID pode identificar uma versão `member` ou um manifesto `package`. Para pacote, `member_name` é obrigatório; se houver mais de um `row_kind` para esse membro, informe também `row_kind`. O corpo retorna o ID do pacote em `version_id` e a projeção selecionada em `history_version_id`.
 
-`GET /ingestion/historico/versoes/{version_id}/alteracoes` compara com a base completa adjacente. `base_version_id` permite selecionar outra base ancestral na linhagem do alvo, do mesmo escopo, contrato e estratégia de identidade. `change_type` aceita `added`, `removed`, `updated` e `variants_changed`; `key` filtra por chave natural. A resposta é paginada e inclui valores anteriores e atuais. `changed_fields` só aparece quando o pareamento por identidade é inequívoco.
+`GET /ingestion/historico/versoes/{version_id}/alteracoes` compara uma versão de membro com a base completa adjacente. Para um manifesto `package`, sem `member_name` compara a estrutura do inventário; com `member_name` compara os registros e pode exigir `row_kind`. `base_version_id` permite selecionar uma base ancestral do mesmo escopo e contrato. `change_type` aceita `added`, `removed`, `updated` e `variants_changed` para registros; comparações estruturais aceitam `added`, `removed` e `updated`. `key` filtra por chave natural. A resposta é paginada. `changed_fields` só aparece quando o pareamento por identidade é inequívoco.
 
-Exemplo para recuperar valores de uma publicação:
+`GET /ingestion/historico/pacotes` lista manifestos de pacote e aceita os mesmos filtros de escopo. A listagem informa contagens e traz `inventory_included=false`; `GET /ingestion/historico/pacotes/{package_version_id}` retorna o inventário completo, cobertura, resumo estrutural adjacente e os links `history_version_ids` de cada membro (`inventory_included=true`). `GET /ingestion/historico/pacotes/{package_version_id}/alteracoes` compara a estrutura de dois inventários: inclusão, retirada autorizada por cobertura completa ou alteração de hash/cabeçalho/estado. Essa comparação não abre nem percorre os artefatos de linhas.
+
+As respostas operacionais de `/ingestion/runs`, `/ingestion/runs/{run_id}/members`, `/ingestion/files`, `/ingestion/files/{file_id}`, `/ingestion/members` e timelines de membro incluem `history_references`. Cada referência informa `resource_type`, `id`, `href`, `file_id`, SHA-256 e `coverage_status`, `coverage_complete` e `coverage_reason`. Arquivos compactados e runs de pacote apontam para manifestos; arquivos simples e membros apontam para as projeções normalizadas ou brutas vigentes. A lista vazia indica que não há uma captura publicada correspondente. As referências não mudam a semântica de `change_summary` operacional nem de `/ingestion/alteracoes`.
+
+Exemplo para consultar a estrutura de um pacote:
 
 ```bash
-curl -G 'https://cvm.tucano.beakcloud.com/ingestion/historico/versoes/<version_id>/registros' \
+curl -H 'Authorization: Bearer <token-admin>' \
+  'https://cvm.tucano.beakcloud.com/ingestion/historico/versoes/<package_version_id>'
+```
+
+Use um `history_version_id` do manifesto ou informe o `package_version_id` junto do membro para recuperar valores:
+
+```bash
+curl -G 'https://cvm.tucano.beakcloud.com/ingestion/historico/versoes/<package_version_id>/registros' \
   -H 'Authorization: Bearer <token-admin>' \
+  --data-urlencode 'member_name=dfp_cia_aberta_BPA_con_2024.csv' \
+  --data-urlencode 'row_kind=dfp_demonstracao' \
   --data-urlencode 'limit=100'
 ```
 

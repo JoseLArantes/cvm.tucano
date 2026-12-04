@@ -17,6 +17,14 @@
 {{- if and .Values.pgbouncer.enabled (not .Values.pgbouncer.authSecretName) -}}
 {{- fail "pgbouncer.enabled requires pgbouncer.authSecretName containing SCRAM userlist.txt" -}}
 {{- end }}
+{{- $historySources := .Values.env.INGESTION_HISTORY_ENABLED_SOURCES | default "" -}}
+{{- $historyBackend := .Values.env.INGESTION_HISTORY_STORAGE_BACKEND | default "local" -}}
+{{- if and (ne $historySources "") (eq $historyBackend "s3") (empty .Values.env.INGESTION_HISTORY_S3_BUCKET) -}}
+{{- fail "INGESTION_HISTORY_ENABLED_SOURCES requires a dedicated INGESTION_HISTORY_S3_BUCKET when storage backend is s3" -}}
+{{- end }}
+{{- if and (ne $historySources "") (eq $historyBackend "local") (or (not .Values.persistence.enabled) (ne .Values.persistence.accessMode "ReadWriteMany")) -}}
+{{- fail "INGESTION_HISTORY_ENABLED_SOURCES with local storage requires persistence.enabled and a shared RWX volume" -}}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:

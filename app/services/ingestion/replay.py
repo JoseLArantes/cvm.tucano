@@ -204,6 +204,44 @@ def _resolver_input_for_row(row_kind: str, dados: dict[str, Any]) -> ResolverInp
     )
 
 
+def _schedule_parent_zip_finalizer_if_ready(db: Session, *, parent_execucao_id: Any) -> bool:
+    parent = db.get(ExecucaoSincronizacao, parent_execucao_id)
+    if parent is None or parent.status == "cancelada":
+        return False
+    from app.models.ingestion_queue import IngestionQueueItem
+
+    existing_parent_item = db.scalar(
+        select(IngestionQueueItem).where(
+            IngestionQueueItem.execucao_sincronizacao_id == parent.id
+        )
+    )
+    if existing_parent_item is not None and existing_parent_item.status == "waiting_manual":
+        return False
+    child_statuses = db.scalars(
+        select(ExecucaoSincronizacao.status).where(
+            ExecucaoSincronizacao.parent_execucao_id == parent.id
+        )
+    ).all()
+    terminal_statuses = {"sucesso", "sucesso_com_alerta", "sem_alteracao", "skipped", "falha", "cancelada"}
+    if not child_statuses or any(status not in terminal_statuses for status in child_statuses):
+        return False
+
+    from uuid import uuid4
+
+    from app.worker.tasks import _capturar_na_fila
+
+    _capturar_na_fila(
+        None,
+        task_name="app.worker.tasks.finalizar_sincronizacao_zip_task",
+        task_args=[str(parent.id)],
+        task_kwargs={},
+        execution_id=str(parent.id),
+        kind="continuation",
+        task_id_override=str(uuid4()),
+    )
+    return True
+
+
 def replay_ingestion_row(
     db: Session,
     *,
@@ -416,6 +454,10 @@ def replay_ingestion_run(db: Session, *, run_id: Any) -> dict[str, Any]:
             child_execucao_id=str(execucao.id),
             force_reimport=True,
             task_id="replay",
+        )
+        _schedule_parent_zip_finalizer_if_ready(
+            db,
+            parent_execucao_id=execucao.parent_execucao_id,
         )
         return {"status": resultado["status"], "execucao_id": resultado["execucao_id"]}
 

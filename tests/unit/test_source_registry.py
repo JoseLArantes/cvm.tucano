@@ -261,6 +261,10 @@ def test_history_policy_is_resolved_for_every_catalog_dataset_and_isin_input() -
             assert policy.campos_chave
             assert policy.politica_variantes == "group_by_identity_without_positional_pairing"
             assert policy.origem in {"dataset_contract", "auxiliary_contract"}
+        elif policy.estrategia_identidade == "natural_key_or_content_hash_multiset":
+            assert policy.campos_chave
+            assert policy.politica_variantes == "natural_key_or_content_occurrences"
+            assert policy.origem == "dataset_contract"
         else:
             assert policy.campos_chave == ()
             assert policy.politica_variantes == "preserve_content_occurrences"
@@ -294,18 +298,29 @@ def test_history_policy_uses_reviewed_keys_and_declared_occurrence_fallbacks() -
         for item in listar_politicas_historico()
     }
 
-    assert policies[("cadastro", "cadastro_registro_cvm")].campos_chave == (
-        "fonte_cadastro", "codigo_cvm", "cnpj_companhia"
+    assert policies[("cadastro", "cadastro_registro_cvm")].contrato_chave == (
+        "cadastro.fonte_codigo_cvm_ou_cnpj_origem-v2"
     )
+    assert policies[("cadastro", "cadastro_registro_cvm")].campos_chave == (
+        "fonte_cadastro", "codigo_cvm", "cnpj_companhia_origem"
+    )
+    assert policies[("cadastro", "cadastro_registro_cvm")].versao_contrato == "cadastro-normalized-v2"
     assert policies[("dfp", "dfp_demonstracao")].estrategia_identidade == "natural_key"
     assert policies[("fii", "fii_geral")].estrategia_identidade == "natural_key"
     assert policies[("isin", "isin_referencia")].campos_chave == ("codigo_isin",)
+    assert policies[("isin", "isin_referencia")].contrato_chave == "isin.codigo_isin_cnpj-v1"
+    assert policies[("isin", "isin_referencia")].versao_contrato == "isin-effective-projection-v1"
+    assert policies[("ipe", "ipe_documento")].estrategia_identidade == "natural_key_or_content_hash_multiset"
+    assert policies[("ipe", "ipe_documento")].campos_chave == ("protocolo_entrega", "tipo", "versao")
+    assert policies[("ipe", "ipe_documento")].versao_contrato == "ipe-normalized-v2"
+    assert policies[("vlmo", "vlmo_documento")].estrategia_identidade == "natural_key_or_content_hash_multiset"
+    assert policies[("vlmo", "vlmo_documento")].campos_chave == ("protocolo_entrega", "versao")
+    assert policies[("vlmo", "vlmo_documento")].versao_contrato == "vlmo-normalized-v2"
 
     # These data shapes deliberately keep occurrence comparison until a stable
     # identity has been reviewed; source relationship keys are not comparison keys.
     assert policies[("fre", "fre_auditor")].estrategia_identidade == "content_hash_multiset"
     assert policies[("fca", "fca_geral")].estrategia_identidade == "content_hash_multiset"
-    assert policies[("ipe", "ipe_documento")].estrategia_identidade == "content_hash_multiset"
     assert policies[("vlmo", "vlmo_consolidado")].estrategia_identidade == "content_hash_multiset"
 
 

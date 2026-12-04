@@ -329,6 +329,10 @@ class Settings(BaseSettings):
         default="local",
         alias="INGESTION_HISTORY_STORAGE_BACKEND",
     )
+    ingestion_history_enabled_sources: str = Field(
+        default="cadastro,isin,dfp,itr,fre,fca,ipe,vlmo,cgvn,fii",
+        alias="INGESTION_HISTORY_ENABLED_SOURCES",
+    )
     ingestion_history_storage_prefix: str = Field(
         default="ingestion-history/",
         alias="INGESTION_HISTORY_STORAGE_PREFIX",
@@ -351,6 +355,14 @@ class Settings(BaseSettings):
     temp_dir: str = Field(default="data/temp_updates", alias="TEMP_DIR")
     public_companies_cvm: str = Field(default="", alias="PUBLIC_COMPANIES_CVM")
     public_cache_ttl_seconds: int = Field(default=86400, alias="PUBLIC_CACHE_TTL_SECONDS")
+
+    @property
+    def ingestion_history_enabled_source_set(self) -> frozenset[str]:
+        return frozenset(
+            source.strip().lower()
+            for source in self.ingestion_history_enabled_sources.split(",")
+            if source.strip()
+        )
 
     @property
     def public_companies_list(self) -> list[int]:

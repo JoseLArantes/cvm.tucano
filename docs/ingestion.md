@@ -1046,8 +1046,18 @@ Definida no modulo `config` (variaveis de ambiente com prefixo `INGESTION_`):
 | `INGESTION_STAGE_BATCH_SIZE` | `5000` | Linhas por batch durante stage |
 | `INGESTION_PROMOTE_BATCH_SIZE` | `5000` | Linhas por batch durante promocao |
 | `STORAGE_DIR` | `data/storage` | Diretorio para arquivos temporarios |
+| `INGESTION_HISTORY_STORAGE_BACKEND` | `local` | Backend dos snapshots historicos: `local` ou `s3` compativel |
+| `INGESTION_HISTORY_ENABLED_SOURCES` | fontes suportadas | Fontes cuja captura historica esta ativa; lista separada por virgula, vazia desativa novas capturas |
+| `INGESTION_HISTORY_STORAGE_PREFIX` | `ingestion-history/` | Namespace de objetos historicos, separado dos artifacts operacionais |
+| `INGESTION_HISTORY_S3_ENDPOINT_URL` | vazio | Endpoint do object storage S3 compativel |
+| `INGESTION_HISTORY_S3_BUCKET` | vazio | Bucket dedicado aos snapshots historicos |
+| `INGESTION_HISTORY_S3_REGION` | `auto` | Regiao do backend S3 compativel |
+| `INGESTION_HISTORY_S3_ACCESS_KEY_ID` | vazio | Credencial de acesso fornecida pelo ambiente/Secret |
+| `INGESTION_HISTORY_S3_SECRET_ACCESS_KEY` | vazio | Segredo de acesso fornecido pelo ambiente/Secret |
 | `CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB` | `1500000` | Limite de memoria do worker (KB) antes de restart |
 | `WORKER_REPLICAS` | `4` | Numero de replicas do Celery worker no docker-compose |
+
+O armazenamento local do historico exige que API e workers compartilhem o mesmo volume persistente; no Docker Compose do repositorio, o workspace montado em `/app` atende esse requisito. Em implantacoes com varios pods, use o backend S3 compativel ou outro Artifact Store compartilhado. O Helm inicia com `INGESTION_HISTORY_ENABLED_SOURCES` vazio e exige bucket dedicado para S3; credenciais devem vir de Kubernetes Secrets, nunca do ConfigMap. Ative fontes por grupos somente depois de validar leitura e escrita do Artifact Store, migrar o banco com `alembic upgrade head` e confirmar a primeira captura completa por escopo. Cada upload S3 e lido de volta e seu SHA-256 e tamanho sao verificados antes da transacao que publica a referencia; falha nessa verificacao impede a publicacao, mas pode deixar um objeto sem referencia para uma futura limpeza controlada. Desativar a captura nao remove versoes publicadas nem impede sua consulta. O historico nao faz backfill de runs anteriores a ativacao.
 
 Anos iniciais por fonte (environment vars):
 

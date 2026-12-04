@@ -1,14 +1,18 @@
 import io
 import zipfile
 from datetime import UTC, date, datetime
+from pathlib import Path
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.companhia import Companhia
-from app.models.ingestion import IngestionRow, QuarantineItem
+from app.models.ingestion import IngestionHistoryVersion, IngestionRow, QuarantineItem
 from app.models.ipe import IpeDocumento
+from app.services.ingestion import history
 from app.services.ingestion.ipe import sincronizar_ipe
+from app.services.ingestion.versioned_artifact_store import LocalVersionedArtifactStore
 
 
 def _companhia() -> Companhia:
@@ -197,3 +201,66 @@ def test_sincronizar_ipe_accepts_same_document_shape_with_distinct_protocols(db_
         "015253IPE290420250104574411-37",
         "015253IPE290420250104574412-38",
     ]
+
+
+@pytest.mark.parametrize(
+    ("protocolo", "expected_change_types"),
+    [
+        ("015253IPE290420250104574411-37", {"updated"}),
+        ("", {"inserted", "removed"}),
+    ],
+)
+def test_ipe_history_uses_protocol_identity_and_occurrence_fallback(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    protocolo: str,
+    expected_change_types: set[str],
+) -> None:
+    monkeypatch.setattr(history, "_artifact_store", lambda: LocalVersionedArtifactStore(tmp_path / "history"))
+    db_session.add(_companhia())
+    db_session.commit()
+
+    def payload(assunto: str) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as zip_file:
+            zip_file.writestr(
+                "ipe_cia_aberta_2025.csv",
+                (
+                    "CNPJ_Companhia;Nome_Companhia;Codigo_CVM;Data_Referencia;Categoria;Tipo;Especie;Assunto;"
+                    "Data_Entrega;Tipo_Apresentacao;Protocolo_Entrega;Versao;Link_Download\n"
+                    f"00.000.000/0001-91;Banco do Brasil S.A.;1023;2025-04-29;Assembleia;AGE;Boletim de voto;{assunto};"
+                    f"2025-03-28;Apresentacao;{protocolo};1;http://ipe/documento\n"
+                ).encode("latin1"),
+            )
+        return buffer.getvalue()
+
+    assert sincronizar_ipe(db_session, 2025, downloader=lambda _: payload("Assunto inicial"))["status"] == "sucesso"
+    assert sincronizar_ipe(db_session, 2025, downloader=lambda _: payload("Assunto alterado"))["status"] == "sucesso"
+
+    versions = list(
+        db_session.scalars(
+            select(IngestionHistoryVersion)
+            .where(IngestionHistoryVersion.tipo_fonte == "ipe", IngestionHistoryVersion.row_kind == "ipe_documento")
+            .order_by(IngestionHistoryVersion.created_at.asc())
+        )
+    )
+    assert len(versions) == 2
+    base, current = versions
+    assert current.identity_strategy == "natural_key_or_content_hash_multiset"
+    changes = history.iter_history_changes(
+        db_session,
+        str(current.id),
+        current.membro,
+        base_version_id=str(base.id),
+    )
+    assert {item["change_type"] for item in changes["items"]} == expected_change_types
+    if protocolo:
+        assert changes["items"][0]["natural_key"] == {
+            "protocolo_entrega": protocolo,
+            "tipo": "AGE",
+            "versao": 1,
+        }
+        assert changes["items"][0]["fields"] == {
+            "assunto": {"before": "Assunto inicial", "after": "Assunto alterado"}
+        }

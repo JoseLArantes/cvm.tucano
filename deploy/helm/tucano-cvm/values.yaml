@@ -157,6 +157,8 @@ env:
   INGESTION_PROMOTE_BATCH_SIZE: "5000"
   STORAGE_DIR: "data/storage"
   INGESTION_HISTORY_STORAGE_BACKEND: "s3"
+  # Enable source groups only after the shared Artifact Store is validated.
+  INGESTION_HISTORY_ENABLED_SOURCES: ""
   INGESTION_HISTORY_STORAGE_PREFIX: "ingestion-history/"
   INGESTION_HISTORY_S3_ENDPOINT_URL: ""
   INGESTION_HISTORY_S3_BUCKET: ""

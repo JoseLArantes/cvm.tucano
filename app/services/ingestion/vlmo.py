@@ -87,6 +87,13 @@ def _vlmo_history_values(row: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
 
 
+def _vlmo_document_history_key(row: dict[str, Any]) -> dict[str, Any] | None:
+    protocolo = row.get("protocolo_entrega")
+    if not protocolo:
+        return None
+    return {"protocolo_entrega": protocolo, "versao": row.get("versao")}
+
+
 _PROMOTED_ROW_KINDS = {"vlmo_documento", "vlmo_consolidado"}
 _ARQUIVO_PRINCIPAL = "vlmo_cia_aberta_{ano}.csv"
 _ARQUIVO_CONSOLIDADO = "vlmo_cia_aberta_con_{ano}.csv"
@@ -912,8 +919,11 @@ def _process_vlmo_member(
                     run=run,
                     member_name=member.member_name,
                     source_sha256=member.member_sha256,
-                    contract_version="vlmo-normalized-v1",
+                    contract_version=(
+                        "vlmo-normalized-v2" if row_kind == "vlmo_documento" else "vlmo-normalized-v1"
+                    ),
                     row_kind=row_kind,
+                    natural_key_fn=_vlmo_document_history_key if row_kind == "vlmo_documento" else None,
                 )
                 history_writers[row_kind] = writer
                 history_batches[row_kind] = []

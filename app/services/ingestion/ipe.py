@@ -85,6 +85,17 @@ def _ipe_history_values(row: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
 
 
+def _ipe_history_key(row: dict[str, Any]) -> dict[str, Any] | None:
+    protocolo = row.get("protocolo_entrega")
+    if not protocolo:
+        return None
+    return {
+        "protocolo_entrega": protocolo,
+        "tipo": row.get("tipo"),
+        "versao": row.get("versao"),
+    }
+
+
 _CAMPOS_NEGOCIO = {
     "companhia_id",
     "cnpj_companhia",
@@ -645,8 +656,9 @@ def _process_ipe_member(
                     run=run,
                     member_name=member.member_name,
                     source_sha256=member.member_sha256,
-                    contract_version="ipe-normalized-v1",
+                    contract_version="ipe-normalized-v2",
                     row_kind=row_kind,
+                    natural_key_fn=_ipe_history_key,
                 )
                 history_writers[row_kind] = writer
                 history_batches[row_kind] = []

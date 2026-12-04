@@ -18,11 +18,14 @@ This context covers the priority pipeline that acquires, normalizes, stores, and
 - **ExecucaoSincronizacao** means the synchronization execution record used as a primary operational state source.
 - **Member** means a CSV file inside a CVM ZIP artifact.
 - **Ingestion Data Version** means an immutable capture of comparable values for one source scope under a declared comparison contract. It is distinct from an `IngestionRun` and from the observation of remote artifact metadata.
+- **Package Version** means an immutable manifest for one acquired archive or file, including its source hash, inventory, per-member hashes, coverage, and links to member data versions. A partial package remains an observation but does not replace the latest complete package reference.
+- **Member Data Version** means an immutable capture of one inventoried member under a specific `row_kind` and comparison contract; one package member may link to multiple member data versions.
 - **Snapshot** means the recoverable set of source values captured for a dataset or member at one version, including records later removed from the current canonical state.
 - **Comparison Identity** means the stable identity used to match source records between versions. It is independent from row position, processing metadata, and the source artifact checksum.
 - **Value Projection** means the fields retained as comparable source values, with provenance and processing lineage kept outside that comparison payload.
 - **Coverage Evidence** means the dataset-specific proof required to call a captured version complete: all source rows must normalize as valid records, or raw rows must be fully decoded when no normalization is part of the representation.
 - **Occurrence Comparison** means comparing a multiset of canonical record contents when no safe stable key is known; identical duplicates retain their count and are never paired by row position.
+- **Hybrid Identity Strategy** means using a declared natural key for rows where the adapter can prove it is present, while routing rows without that key into a separate content-hash occurrence identity namespace.
 - **Version Coverage** means evidence that the full dataset scope was captured. Only complete coverage can support inferring that a record was removed; partial, rejected, truncated, or unauthorized-empty captures cannot.
 - **Reusable member result** means a previously successful member execution that can be reused by `member_sha256` in a later rerun, even if the yearly ZIP parent execution that originally contained it ended in failure.
 - **Header seed** means the compact set of previously promoted document identities used to resolve company identity during isolated member replay.

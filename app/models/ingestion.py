@@ -65,11 +65,6 @@ class IngestionHistoryVersion(Base):
 
     __tablename__ = "ingestion_history_versions"
     __table_args__ = (
-        UniqueConstraint(
-            "scope_key",
-            "ingestion_run_id",
-            name="uq_ing_history_versions_scope_run",
-        ),
         Index(
             "ix_ing_history_versions_scope_created",
             "scope_key",
@@ -106,6 +101,9 @@ class IngestionHistoryVersion(Base):
     row_kind: Mapped[str | None] = mapped_column(String(80))
     ingestion_run_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("ingestion_runs.id"), nullable=False
+    )
+    execucao_sincronizacao_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("execucoes_sincronizacao.id", ondelete="SET NULL"), index=True
     )
     parent_version_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("ingestion_history_versions.id")
@@ -150,6 +148,137 @@ class IngestionHistoryHead(Base):
     )
 
 
+class IngestionHistoryPackageVersion(Base):
+    """Immutable inventory manifest for one captured source package."""
+
+    __tablename__ = "ingestion_history_package_versions"
+    __table_args__ = (
+        Index("ix_ing_history_packages_scope_created", "scope_key", "created_at"),
+        Index("ix_ing_history_packages_run", "ingestion_run_id"),
+        Index("ix_ing_history_packages_source_sha", "source_sha256"),
+        Index("ix_ing_history_packages_coverage", "tipo_fonte", "ano", "coverage_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    scope_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    tipo_fonte: Mapped[str] = mapped_column(String(50), nullable=False)
+    ano: Mapped[int | None] = mapped_column(Integer)
+    arquivo_logico: Mapped[str] = mapped_column(String(255), nullable=False)
+    ingestion_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_runs.id"), nullable=False
+    )
+    execucao_sincronizacao_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("execucoes_sincronizacao.id", ondelete="SET NULL"), index=True
+    )
+    parent_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_package_versions.id")
+    )
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    contract_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    coverage_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    coverage_message: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    manifest_key: Mapped[str] = mapped_column(String(1000), nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    manifest_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    member_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    complete_member_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    added_member_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    removed_member_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_member_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unchanged_member_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class IngestionHistoryPackageMember(Base):
+    """One inventoried package entry and its optional normalized history version."""
+
+    __tablename__ = "ingestion_history_package_members"
+    __table_args__ = (
+        UniqueConstraint("package_version_id", "member_name", name="uq_ing_history_package_member_name"),
+        Index("ix_ing_history_package_members_member_sha", "member_sha256"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    package_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_package_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    member_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    member_sha256: Mapped[str | None] = mapped_column(String(64))
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    header: Mapped[list[str] | None] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    coverage_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class IngestionHistoryPackageMemberVersion(Base):
+    """N:N link between an inventoried package entry and its row-kind versions."""
+
+    __tablename__ = "ingestion_history_package_member_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "package_member_id",
+            "history_version_id",
+            name="uq_ing_history_package_member_version",
+        ),
+        Index("ix_ing_history_package_member_versions_history", "history_version_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    package_member_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_package_members.id", ondelete="CASCADE"), nullable=False
+    )
+    history_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_versions.id", ondelete="CASCADE"), nullable=False
+    )
+
+
+class IngestionHistoryPackageHead(Base):
+    """Pointer to the latest fully covered package version."""
+
+    __tablename__ = "ingestion_history_package_heads"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    scope_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    tipo_fonte: Mapped[str] = mapped_column(String(50), nullable=False)
+    ano: Mapped[int | None] = mapped_column(Integer)
+    arquivo_logico: Mapped[str] = mapped_column(String(255), nullable=False)
+    latest_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_package_versions.id"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class IngestionHistoryPackageObservation(Base):
+    """Latest observed package, separate from the latest complete package head."""
+
+    __tablename__ = "ingestion_history_package_observations"
+    __table_args__ = (
+        UniqueConstraint("scope_key", name="uq_ing_history_package_observation_scope"),
+        Index("ix_ing_history_package_observations_run", "ingestion_run_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    scope_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_package_versions.id", ondelete="CASCADE"), nullable=False
+    )
+    ingestion_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_runs.id"), nullable=False
+    )
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 @event.listens_for(IngestionHistoryVersion, "before_update")
 def _reject_ingestion_history_version_update(_mapper: Any, _connection: Any, _target: Any) -> None:
     raise ValueError("ingestion_history_versions_are_immutable")
@@ -158,6 +287,40 @@ def _reject_ingestion_history_version_update(_mapper: Any, _connection: Any, _ta
 @event.listens_for(IngestionHistoryVersion, "before_delete")
 def _reject_ingestion_history_version_delete(_mapper: Any, _connection: Any, _target: Any) -> None:
     raise ValueError("ingestion_history_versions_are_immutable")
+
+
+@event.listens_for(IngestionHistoryPackageVersion, "before_update")
+def _reject_ingestion_history_package_version_update(_mapper: Any, _connection: Any, _target: Any) -> None:
+    raise ValueError("ingestion_history_package_versions_are_immutable")
+
+
+@event.listens_for(IngestionHistoryPackageVersion, "before_delete")
+def _reject_ingestion_history_package_version_delete(_mapper: Any, _connection: Any, _target: Any) -> None:
+    raise ValueError("ingestion_history_package_versions_are_immutable")
+
+
+@event.listens_for(IngestionHistoryPackageMember, "before_update")
+def _reject_ingestion_history_package_member_update(_mapper: Any, _connection: Any, _target: Any) -> None:
+    raise ValueError("ingestion_history_package_members_are_immutable")
+
+
+@event.listens_for(IngestionHistoryPackageMember, "before_delete")
+def _reject_ingestion_history_package_member_delete(_mapper: Any, _connection: Any, _target: Any) -> None:
+    raise ValueError("ingestion_history_package_members_are_immutable")
+
+
+@event.listens_for(IngestionHistoryPackageMemberVersion, "before_update")
+def _reject_ingestion_history_package_member_version_update(
+    _mapper: Any, _connection: Any, _target: Any
+) -> None:
+    raise ValueError("ingestion_history_package_member_versions_are_immutable")
+
+
+@event.listens_for(IngestionHistoryPackageMemberVersion, "before_delete")
+def _reject_ingestion_history_package_member_version_delete(
+    _mapper: Any, _connection: Any, _target: Any
+) -> None:
+    raise ValueError("ingestion_history_package_member_versions_are_immutable")
 
 
 class IngestionPhaseExecution(Base):
@@ -605,6 +768,12 @@ class IngestionFinanceiroStageRow(Base):
             "ix_ing_fin_stage_member_hash",
             "ingestion_file_member_id",
             "normalized_hash",
+        ),
+        Index(
+            "ix_ing_fin_stage_member_kind_source_hash",
+            "ingestion_file_member_id",
+            "row_kind",
+            "hash_origem",
         ),
     )
 

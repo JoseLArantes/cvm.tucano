@@ -172,6 +172,8 @@ class S3VersionedArtifactStore:
                 )
             except Exception as exc:
                 raise ArtifactStoreUnavailable("history_s3_put_failed") from exc
+        if not self.verify(key, sha256, size):
+            raise ArtifactStoreUnavailable("history_s3_put_verification_failed")
         return ArtifactReference(key, sha256, size, content_type)
 
     def open_stream(self, key: str) -> BinaryIO:
