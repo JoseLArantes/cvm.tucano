@@ -5,7 +5,9 @@ from app.services.ingestion.source_registry import (
     fontes_implementadas,
     listar_datasets,
     listar_fontes,
+    listar_politicas_historico,
     obter_fonte,
+    politica_historico_para_captura,
 )
 
 
@@ -224,3 +226,111 @@ def test_registry_coverage_guards_for_current_sources() -> None:
     }
     for row_kind in row_kinds:
         assert dataset_por_row_kind(row_kind) is not None
+
+
+def test_history_policy_is_resolved_for_every_catalog_dataset_and_isin_input() -> None:
+    registrations = listar_politicas_historico()
+    source_registrations = [item for item in registrations if item.fonte != "isin"]
+    expected_dataset_count = sum(len(source.datasets) for source in listar_fontes())
+
+    assert len(source_registrations) == expected_dataset_count
+    assert {item.fonte for item in source_registrations} == {item.fonte for item in listar_fontes()}
+    assert {
+        (item.fonte, item.dataset, item.member_name_template)
+        for item in source_registrations
+    } == {
+        (source.fonte, dataset.dataset, dataset.member_name_template)
+        for source in listar_fontes()
+        for dataset in source.datasets
+    }
+
+    for registration in registrations:
+        policy = registration.politica
+        assert registration.dataset
+        assert registration.member_name_template
+        assert policy.contrato_chave
+        assert policy.versao_contrato
+        assert policy.politica_ausencia == "infer_removed_only_with_complete_coverage"
+        assert policy.politica_arquivo_vazio == "partial"
+        assert policy.evidencia_cobertura_completa == (
+            "all_source_rows_valid"
+            if policy.projecao_valores == "normalized_values"
+            else "all_source_rows_decoded"
+        )
+        if policy.estrategia_identidade == "natural_key":
+            assert policy.campos_chave
+            assert policy.politica_variantes == "group_by_identity_without_positional_pairing"
+            assert policy.origem in {"dataset_contract", "auxiliary_contract"}
+        else:
+            assert policy.campos_chave == ()
+            assert policy.politica_variantes == "preserve_content_occurrences"
+
+    cadastro_members = {
+        item.member_name_template
+        for item in source_registrations
+        if item.fonte == "cadastro"
+    }
+    assert cadastro_members == {"cad_cia_aberta.csv", "cad_cia_estrang.csv"}
+    assert {
+        (item.dataset, item.member_name_template, item.row_kind)
+        for item in registrations
+        if item.fonte == "isin"
+    } == {
+        ("isin_emissores_raw", "EMISSOR.txt", "raw_text"),
+        ("isin_referencias_raw", "NUMERACA.TXT", "raw_text"),
+        ("isin_emissores", "EMISSOR.txt", "isin_emissor"),
+        ("isin_referencias", "NUMERACA.TXT", "isin_referencia"),
+    }
+
+    assert {item.politica.evidencia_cobertura_completa for item in registrations} == {
+        "all_source_rows_valid",
+        "all_source_rows_decoded",
+    }
+
+
+def test_history_policy_uses_reviewed_keys_and_declared_occurrence_fallbacks() -> None:
+    policies = {
+        (item.fonte, item.row_kind): item.politica
+        for item in listar_politicas_historico()
+    }
+
+    assert policies[("cadastro", "cadastro_registro_cvm")].campos_chave == (
+        "fonte_cadastro", "codigo_cvm", "cnpj_companhia"
+    )
+    assert policies[("dfp", "dfp_demonstracao")].estrategia_identidade == "natural_key"
+    assert policies[("fii", "fii_geral")].estrategia_identidade == "natural_key"
+    assert policies[("isin", "isin_referencia")].campos_chave == ("codigo_isin",)
+
+    # These data shapes deliberately keep occurrence comparison until a stable
+    # identity has been reviewed; source relationship keys are not comparison keys.
+    assert policies[("fre", "fre_auditor")].estrategia_identidade == "content_hash_multiset"
+    assert policies[("fca", "fca_geral")].estrategia_identidade == "content_hash_multiset"
+    assert policies[("ipe", "ipe_documento")].estrategia_identidade == "content_hash_multiset"
+    assert policies[("vlmo", "vlmo_consolidado")].estrategia_identidade == "content_hash_multiset"
+
+
+def test_unknown_runtime_member_gets_a_safe_explicit_fallback_policy() -> None:
+    policy = politica_historico_para_captura(
+        fonte="fca",
+        row_kind="unmapped_member_rows",
+        member_name="fca_cia_aberta_future_member_2025.csv",
+        ano=2025,
+        dataset=None,
+    )
+
+    assert policy.estrategia_identidade == "content_hash_multiset"
+    assert policy.contrato_chave == "canonical-semantic-sha256-occurrences"
+    assert policy.projecao_valores == "normalized_values"
+    assert policy.politica_variantes == "preserve_content_occurrences"
+    assert policy.politica_ausencia == "infer_removed_only_with_complete_coverage"
+    assert policy.politica_arquivo_vazio == "partial"
+    assert policy.origem == "unknown_member_fallback"
+
+    raw_policy = politica_historico_para_captura(
+        fonte="fca",
+        row_kind="raw_csv",
+        member_name="fca_cia_aberta_future_member_2025.csv",
+        ano=2025,
+    )
+    assert raw_policy.estrategia_identidade == "content_hash_multiset"
+    assert raw_policy.projecao_valores == "raw_csv_cells"

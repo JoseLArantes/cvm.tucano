@@ -43,6 +43,28 @@ ARQUIVO_CADASTRO_ESTRANGEIRA = "cad_cia_estrang.csv"
 FONTE_CADASTRO_ABERTA = "cad_cia_aberta"
 FONTE_CADASTRO_ESTRANGEIRA = "cad_cia_estrang"
 _logger = logging.getLogger(__name__)
+_HISTORY_BATCH_SIZE = 1000
+_HISTORY_METADATA_FIELDS = {
+    "linha_origem", "arquivo_origem", "ano_origem", "hash_origem", "hash_sem_mercado",
+    "row_fingerprint", "companhia_id",
+}
+
+
+def _cadastro_history_values(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
+
+
+def _cadastro_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    if row.get("codigo_cvm") is not None:
+        return {
+            "fonte_cadastro": row.get("fonte_cadastro"),
+            "codigo_cvm": row.get("codigo_cvm"),
+        }
+    return {
+        "fonte_cadastro": row.get("fonte_cadastro"),
+        "cnpj_companhia": row.get("cnpj_companhia"),
+    }
+
 
 _CAMPOS_NEGOCIO_REGISTRO_CVM = (
     "denominacao_social",
@@ -1009,7 +1031,6 @@ def pre_processar_cadastro(
     storage_path = Path(settings.storage_dir) / str(execucao.id)
     dest_abertas = storage_path / ARQUIVO_CADASTRO_ABERTA
     dest_estrangeiras = storage_path / ARQUIVO_CADASTRO_ESTRANGEIRA
-
     try:
         if downloader is not None:
             dest_abertas.parent.mkdir(parents=True, exist_ok=True)
@@ -1034,7 +1055,16 @@ def pre_processar_cadastro(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        if anterior is not None and not force_reimport:
+        from app.services.ingestion.history import has_complete_member_history
+
+        history_baseline_complete = has_complete_member_history(
+            db,
+            tipo_fonte="cadastro",
+            ano=None,
+            member_names=(ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA),
+            row_kind="raw_csv",
+        )
+        if anterior is not None and not force_reimport and history_baseline_complete:
             if materializar_isin_se_inalterado:
                 from app.services.ingestion.isin import registrar_materializacao_isin
 
@@ -1199,6 +1229,8 @@ def ingerir_cadastro(
     storage_path = Path(settings.storage_dir) / str(execucao.id)
     dest_abertas = storage_path / ARQUIVO_CADASTRO_ABERTA
     dest_estrangeiras = storage_path / ARQUIVO_CADASTRO_ESTRANGEIRA
+    history_writers: dict[str, Any] = {}
+    history_batches: dict[str, list[dict[str, Any]]] = {}
 
     try:
         # Self-healing fallback: make sure both files are on disk
@@ -1228,6 +1260,62 @@ def ingerir_cadastro(
 
         normalizados: list[dict[str, Any]] = []
         rejeitados = 0
+        rejeitados_por_arquivo = {
+            ARQUIVO_CADASTRO_ABERTA: 0,
+            ARQUIVO_CADASTRO_ESTRANGEIRA: 0,
+        }
+        hash_abertas = _sha256_arquivo(dest_abertas)
+        hash_estrangeiras = _sha256_arquivo(dest_estrangeiras)
+
+        from app.services.ingestion.history import record_raw_csv_history
+
+        if run is not None:
+            for member_name, member_path, member_sha256 in (
+                (ARQUIVO_CADASTRO_ABERTA, dest_abertas, hash_abertas),
+                (ARQUIVO_CADASTRO_ESTRANGEIRA, dest_estrangeiras, hash_estrangeiras),
+            ):
+                record_raw_csv_history(
+                    db,
+                    run=run,
+                    member_name=member_name,
+                    payload=member_path.read_bytes(),
+                    source_sha256=member_sha256,
+                    logical_file=member_name,
+                )
+
+        from app.services.ingestion.history import HistoryWriter
+
+        def obter_writer(arquivo: str, source_sha256: str) -> Any | None:
+            if run is None:
+                return None
+            writer = history_writers.get(arquivo)
+            if writer is None:
+                writer = HistoryWriter(
+                    db,
+                    run=run,
+                    member_name=arquivo,
+                    source_sha256=source_sha256,
+                    contract_version="cadastro-normalized-v1",
+                    row_kind="cadastro_registro_cvm",
+                    logical_file=arquivo,
+                    natural_key_fn=_cadastro_history_key,
+                )
+                history_writers[arquivo] = writer
+                history_batches[arquivo] = []
+            return writer
+
+        def capturar_historico(arquivo: str, source_sha256: str, row: dict[str, Any]) -> None:
+            writer = obter_writer(arquivo, source_sha256)
+            if writer is None:
+                return
+            history_batch = history_batches[arquivo]
+            history_batch.append(_cadastro_history_values(row))
+            if len(history_batch) >= _HISTORY_BATCH_SIZE:
+                writer.write_rows(history_batch)
+                history_batch.clear()
+
+        obter_writer(ARQUIVO_CADASTRO_ABERTA, hash_abertas)
+        obter_writer(ARQUIVO_CADASTRO_ESTRANGEIRA, hash_estrangeiras)
 
         for linha_origem, row in enumerate(abertas, start=2):
             resultado = normalizar_linha_cadastro_aberta(row, linha_origem=linha_origem)
@@ -1236,8 +1324,10 @@ def ingerir_cadastro(
                 _registrar_diagnostico_cnpj(diagnostico_cnpj)
             if resultado.status != "valid" or resultado.data is None:
                 rejeitados += 1
+                rejeitados_por_arquivo[ARQUIVO_CADASTRO_ABERTA] += 1
                 continue
             normalizados.append(resultado.data)
+            capturar_historico(ARQUIVO_CADASTRO_ABERTA, hash_abertas, resultado.data)
 
         for linha_origem, row in enumerate(estrangeiras, start=2):
             resultado = normalizar_linha_cadastro_estrangeira(row, linha_origem=linha_origem)
@@ -1246,11 +1336,11 @@ def ingerir_cadastro(
                 _registrar_diagnostico_cnpj(diagnostico_cnpj)
             if resultado.status != "valid" or resultado.data is None:
                 rejeitados += 1
+                rejeitados_por_arquivo[ARQUIVO_CADASTRO_ESTRANGEIRA] += 1
                 continue
             normalizados.append(resultado.data)
+            capturar_historico(ARQUIVO_CADASTRO_ESTRANGEIRA, hash_estrangeiras, resultado.data)
 
-        hash_abertas = _sha256_arquivo(dest_abertas)
-        hash_estrangeiras = _sha256_arquivo(dest_estrangeiras)
         checksum_cadastro = hashlib.sha256(
             f"{ARQUIVO_CADASTRO_ABERTA}:{hash_abertas}:{ARQUIVO_CADASTRO_ESTRANGEIRA}:{hash_estrangeiras}".encode()
         ).hexdigest()
@@ -1260,6 +1350,17 @@ def ingerir_cadastro(
             referencia_fonte=f"{ARQUIVO_CADASTRO_ABERTA}+{ARQUIVO_CADASTRO_ESTRANGEIRA}",
             checksum_fonte=checksum_cadastro,
         )
+
+        for arquivo, writer in history_writers.items():
+            pending = history_batches[arquivo]
+            if pending:
+                writer.write_rows(pending)
+            complete = rejeitados_por_arquivo[arquivo] == 0
+            writer.finalize(
+                complete=complete,
+                coverage_message=None if complete else "linhas_rejeitadas",
+            )
+            writer.close()
 
         from app.services.ingestion.isin import registrar_materializacao_isin
 
@@ -1299,6 +1400,8 @@ def ingerir_cadastro(
         }
 
     except Exception as exc:
+        for writer in history_writers.values():
+            writer.close()
         db.rollback()
         execucao_erro = db.get(ExecucaoSincronizacao, execucao.id)
         if execucao_erro is not None:

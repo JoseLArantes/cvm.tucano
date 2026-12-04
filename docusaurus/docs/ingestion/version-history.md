@@ -1,0 +1,89 @@
+---
+title: Histórico consultável de arquivos ingeridos
+sidebar_position: 7
+---
+
+# Histórico consultável de arquivos ingeridos
+
+O histórico versionado conserva os valores capturados em cada ingestão e permite consultar uma versão ou comparar duas publicações por identidade de registro. Ele complementa o histórico operacional de runs, o inventário de members e os eventos antigos de alteração de campos do domínio.
+
+## O que é armazenado
+
+Cada versão pertence à combinação de fonte, ano, arquivo lógico, member e `row_kind`. Ela registra o SHA-256 do conteúdo recebido, a versão do contrato, `identity_strategy`, a linhagem, a cobertura, as contagens e a referência para um artefato JSONL comprimido. `identity_strategy` informa se o adapter declarou uma chave natural ou se a comparação usa conteúdo e multiplicidade de ocorrências. O artefato contém os valores capturados, não apenas um diff.
+
+Os adapters mantêm registros normalizados para CADASTRO, ISIN, DFP, ITR, FRE, FCA, IPE, VLMO, FII e CGVN. Os pacotes processados também mantêm `row_kind=raw_csv`, inclusive para members com adapter especializado e para members sem adapter. O ISIN conserva as linhas lidas dos arquivos TXT como `raw_text`. Assim, é possível consultar os valores recebidos e, quando houver adapter, os campos normalizados com a chave natural do domínio.
+
+Nos registros normalizados, a chave natural é usada somente quando o adapter declara uma identidade estável para aquele dataset. Nos demais casos, a identidade deriva do conteúdo canônico e da quantidade de ocorrências idênticas. Posição da linha não define identidade. Reordenar linhas não gera mudanças. Quando um valor muda sem uma chave estável, o diff mostra a ocorrência anterior como retirada e a nova como inclusão, pois não há evidência para afirmar que são o mesmo registro.
+
+## Contrato de identidade por dataset
+
+Cada entrada de `source_registry` resolve uma política de histórico com estratégia de identidade, campos ou conteúdo usados como chave, projeção comparável, tratamento de variantes, evidência de cobertura completa, regra de retirada, regra para arquivo vazio e versão do contrato. `all_source_rows_valid` exige que todas as linhas passem pela normalização; `all_source_rows_decoded` é usado quando a representação histórica é bruta e exige que todo o conteúdo seja decodificado. A obrigatoriedade do membro continua declarada no dataset e determina se sua ausência invalida a cobertura do pacote. Os testes percorrem todas as entradas CVM e auxiliares do catálogo; um novo dataset recebe o fallback declarado até que uma chave natural seja revisada.
+
+O fallback de conteúdo compara ocorrências de valores canônicos e preserva duplicatas sem pareá-las por posição. A ausência de registro só significa retirada quando a captura tem cobertura completa. O fallback de arquivo vazio é parcial e não pode avançar o head nem autorizar retirada. Membros desconhecidos encontrados no inventário são capturados como CSV genérico, sem receber uma identidade de negócio inventada.
+
+As duas entregas globais do CADASTRO (`cad_cia_aberta.csv` e `cad_cia_estrang.csv`) fazem parte do catálogo sem ano. `EMISSOR.txt` e `NUMERACA.TXT` do ISIN são entradas auxiliares do catálogo histórico, com versões brutas e projeções normalizadas; elas não são fontes CVM agendáveis.
+
+Campos ausentes são diferentes de campos presentes com `null`. Em `changed_fields`, a ausência aparece como `{"$missing": true}` no lado que não tinha o campo. Valores decimais preservam sua representação textual e a ordem de listas é significativa; valores de coleções `set` são ordenados para produzir uma representação determinística.
+
+Em `raw_csv`, o cabeçalho é preservado como um registro estrutural (`values.record_type=header`). Linhas com cabeçalhos únicos e largura compatível usam um mapa de coluna para valor em `values.fields`; cabeçalhos duplicados ou linhas com largura diferente preservam as células em lista. Por isso, `total_records` e as contagens desse `row_kind` incluem o cabeçalho. Se a CVM reordenar as colunas, as linhas continuam comparáveis pelos nomes das colunas; o próprio registro estrutural do cabeçalho registra a alteração de ordem. Os adapters normalizados expõem campos nomeados em `values`.
+
+## Cobertura e publicação
+
+Uma versão `complete` prova que o escopo foi capturado integralmente e pode servir para inferir retiradas. Uma versão `partial` permanece consultável, com o motivo de cobertura, mas não avança o head comparável e não serve para concluir que uma linha desapareceu. O reconciliador financeiro também não remove linhas canônicas quando o membro não tem cobertura completa.
+
+Cada versão é imutável. O head é um ponteiro atualizado na mesma transação SQL que publica a versão. Uma mudança de contrato começa uma nova base comparável quando o arquivo é reprocessado; como os bytes do arquivo podem continuar iguais, solicite uma reimportação forçada para aplicar um novo contrato a um arquivo que seria ignorado pela deduplicação. Versões de contratos ou estratégias de identidade diferentes não podem ser comparadas automaticamente. Artefatos são comprimidos e endereçados por SHA-256, permitindo reutilizar o mesmo objeto quando o conteúdo é idêntico.
+
+O pipeline grava linhas em lotes e usa SQLite temporário em disco para preparar e ordenar snapshots, reduzindo o uso de memória proporcional ao tamanho do arquivo. O artefato é escrito antes do commit SQL; uma falha de transação pode deixar um objeto sem referência, embora uma repetição do mesmo conteúdo reutilize o mesmo endereço. O coletor automático desses objetos ainda não faz parte do fluxo.
+
+## Primeira captura após ativação
+
+O histórico começa quando um escopo é capturado pela primeira vez. Runs antigas, sem artefato histórico, continuam disponíveis para auditoria operacional, mas a API não consegue reconstruir retroativamente os valores removidos do banco.
+
+Se o conteúdo atual da CVM tiver o mesmo SHA de uma execução antiga, o pipeline detecta que faltam versões completas e processa novamente o arquivo para estabelecer o baseline. Depois de capturar todos os members obrigatórios, futuras verificações sem mudança voltam a ser ignoradas normalmente. A captura inicial representa o conteúdo atual na CVM; ela não reconstitui versões intermediárias que nunca foram preservadas.
+
+## Artifact Store e configuração
+
+No Docker Compose, use armazenamento local compartilhado entre API e workers:
+
+```dotenv
+INGESTION_HISTORY_STORAGE_BACKEND=local
+INGESTION_HISTORY_STORAGE_PREFIX=ingestion-history/
+```
+
+O padrão grava em `STORAGE_DIR/ingestion-history`. No Compose do projeto, os containers montam o workspace em `/app`, portanto compartilham esse diretório. Em outros ambientes com mais de um pod, armazenamento local só é válido se todos os pods enxergarem o mesmo volume persistente.
+
+O chart Helm usa `INGESTION_HISTORY_STORAGE_BACKEND=s3` e o prefixo `ingestion-history/`. Com as configurações atuais, o cliente reutiliza endpoint, bucket, região e credenciais já fornecidos por `RADAR_CVM_R2_*`; o prefixo separa os objetos do Radar. Pode-se configurar um bucket e credenciais próprios com:
+
+```dotenv
+INGESTION_HISTORY_STORAGE_BACKEND=s3
+INGESTION_HISTORY_STORAGE_PREFIX=ingestion-history/
+INGESTION_HISTORY_S3_ENDPOINT_URL=https://s3.example.com
+INGESTION_HISTORY_S3_BUCKET=cvm-ingestion-history
+INGESTION_HISTORY_S3_REGION=auto
+INGESTION_HISTORY_S3_ACCESS_KEY_ID=<credencial via secret manager>
+INGESTION_HISTORY_S3_SECRET_ACCESS_KEY=<credencial via secret manager>
+```
+
+Coloque as credenciais em Secrets, nunca em `values.yaml` ou em um ConfigMap. API, workers de ingestão e workers de controle precisam receber a mesma configuração. O container também precisa de espaço temporário local para gerar o SQLite e o JSONL antes do upload.
+
+Antes do deploy, aplique a migration `20261204_001` com `alembic upgrade head`. Para reversão da aplicação, mantenha as tabelas e os objetos históricos; a migration é aditiva e os dados capturados não devem ser removidos.
+
+## Endpoints
+
+Todos os endpoints abaixo exigem token administrativo. `GET /ingestion/historico/versoes` lista versões e aceita `file_id`, `run_id`, `sha256`, `cursor` e `limit` (máximo 200). `GET /ingestion/historico/versoes/{version_id}` retorna o manifesto. Use o `row_kind` do manifesto para distinguir uma representação normalizada de `raw_csv` ou `raw_text`.
+
+`GET /ingestion/historico/versoes/{version_id}/registros` consulta os valores da versão, com `cursor`, `limit` (máximo 500) e filtro JSON `key`. `member_name` pode ser omitido porque a versão já identifica o member.
+
+`GET /ingestion/historico/versoes/{version_id}/alteracoes` compara com a base completa adjacente. `base_version_id` permite selecionar outra base ancestral na linhagem do alvo, do mesmo escopo, contrato e estratégia de identidade. `change_type` aceita `added`, `removed`, `updated` e `variants_changed`; `key` filtra por chave natural. A resposta é paginada e inclui valores anteriores e atuais. `changed_fields` só aparece quando o pareamento por identidade é inequívoco.
+
+Exemplo para recuperar valores de uma publicação:
+
+```bash
+curl -G 'https://cvm.tucano.beakcloud.com/ingestion/historico/versoes/<version_id>/registros' \
+  -H 'Authorization: Bearer <token-admin>' \
+  --data-urlencode 'limit=100'
+```
+
+Uma versão ou base inexistente retorna `404`; ausência de base, incompatibilidade de contrato ou cobertura parcial retorna `409`; parâmetros inválidos retornam `422`; falha de leitura ou checksum do Artifact Store retorna `503`.
+
+`GET /ingestion/alteracoes` mantém o contrato legado de eventos de campos do domínio. Para recuperar valores completos de uma publicação ou comparar membros, use `/ingestion/historico/versoes`.

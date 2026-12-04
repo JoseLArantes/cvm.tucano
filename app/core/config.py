@@ -325,6 +325,19 @@ class Settings(BaseSettings):
         default=False,
         alias="INGESTION_MEMBER_PAYLOAD_DB_FALLBACK_ENABLED",
     )
+    ingestion_history_storage_backend: Literal["local", "s3"] = Field(
+        default="local",
+        alias="INGESTION_HISTORY_STORAGE_BACKEND",
+    )
+    ingestion_history_storage_prefix: str = Field(
+        default="ingestion-history/",
+        alias="INGESTION_HISTORY_STORAGE_PREFIX",
+    )
+    ingestion_history_s3_endpoint_url: str = Field(default="", alias="INGESTION_HISTORY_S3_ENDPOINT_URL")
+    ingestion_history_s3_bucket: str = Field(default="", alias="INGESTION_HISTORY_S3_BUCKET")
+    ingestion_history_s3_region: str = Field(default="auto", alias="INGESTION_HISTORY_S3_REGION")
+    ingestion_history_s3_access_key_id: str = Field(default="", alias="INGESTION_HISTORY_S3_ACCESS_KEY_ID")
+    ingestion_history_s3_secret_access_key: str = Field(default="", alias="INGESTION_HISTORY_S3_SECRET_ACCESS_KEY")
     storage_dir: str = Field(default="data/storage", alias="STORAGE_DIR")
     updates_service_enabled: bool = Field(default=True, alias="UPDATES_SERVICE_ENABLED")
     auto_trigger_updates: bool = Field(default=False, alias="AUTO_TRIGGER_UPDATES")

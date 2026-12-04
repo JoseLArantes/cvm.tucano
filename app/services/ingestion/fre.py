@@ -127,6 +127,25 @@ from app.services.sincronizacao_fre import (
 )
 
 _BATCH_COMMIT_LINHAS = 5000
+_HISTORY_BATCH_SIZE = 1000
+
+
+def _fre_document_history_natural_key(row: dict[str, Any]) -> dict[str, Any]:
+    # Only document identifiers are stable across republications. Most FRE
+    # tables lack a row identifier; content matching avoids treating shifts in
+    # source line numbers as changes.
+    return {
+        "id_documento": row.get("id_documento"),
+        "versao": row.get("versao"),
+    }
+
+
+def _fre_history_values(row: dict[str, Any]) -> dict[str, Any]:
+    volatile_fields = {
+        "linha_origem", "linha", "arquivo_origem", "hash_origem", "hash_sem_mercado",
+        "row_fingerprint", "ano_origem", "companhia_id",
+    }
+    return {key: value for key, value in row.items() if key not in volatile_fields}
 
 
 def _resultado_linha_ignorada_sem_conteudo_material() -> ValidationResult:
@@ -2261,6 +2280,8 @@ def _process_fre_member(
     header_map: dict[tuple[str | None, int | None, int | None, Any], Any],
     chunk_size: int,
 ) -> None:
+    from app.services.ingestion.history import HistoryWriter
+
     member_type_map = {item.render_member_name(ano=ano): item.dataset for item in listar_datasets("fre")}
     chunks = iter_staged_member_chunks(db, member_id=member.id, chunk_size=chunk_size)
     first_rows = next(chunks, [])
@@ -2280,6 +2301,9 @@ def _process_fre_member(
         return
 
     current_row_kinds_by_model: dict[type[Any], set[str]] = {}
+    history_writers: dict[str, Any] = {}
+    history_batches: dict[str, list[dict[str, Any]]] = {}
+    rejected_before = contadores["rejeitados"]
     current_model, _, _ = _fre_promotion_spec(first_rows[0].row_kind)
     current_row_kinds_by_model.setdefault(current_model, set()).add(first_rows[0].row_kind)
     for rows in chain([first_rows], chunks):
@@ -2327,6 +2351,25 @@ def _process_fre_member(
                 )
                 contadores["rejeitados"] += 1
                 continue
+
+            writer = history_writers.get(row_kind)
+            if writer is None:
+                writer = HistoryWriter(
+                    db,
+                    run=run,
+                    member_name=member.member_name,
+                    source_sha256=member.member_sha256,
+                    contract_version="fre-v1",
+                    row_kind=row_kind,
+                    natural_key_fn=_fre_document_history_natural_key if row_kind == "fre_documento" else None,
+                )
+                history_writers[row_kind] = writer
+                history_batches[row_kind] = []
+            history_batch = history_batches[row_kind]
+            history_batch.append(_fre_history_values(dados))
+            if len(history_batch) >= _HISTORY_BATCH_SIZE:
+                writer.write_rows(history_batch)
+                history_batch.clear()
 
             natural_key = build_natural_key(row_kind, dados)
             duplicate_result = classify_duplicate(
@@ -2476,6 +2519,13 @@ def _process_fre_member(
                 ano_origem=ano,
                 row_kinds=row_kinds,
             )
+    complete = contadores["rejeitados"] == rejected_before
+    for row_kind, writer in history_writers.items():
+        pending = history_batches[row_kind]
+        if pending:
+            writer.write_rows(pending)
+        writer.finalize(complete=complete, coverage_message=None if complete else "linhas_rejeitadas")
+        writer.close()
     gc.collect()
 
 
@@ -2517,6 +2567,16 @@ def sincronizar_fre(
     )
     db.commit()
     db.refresh(run)
+    row_kind_map, required_members, optional_members = map_fre_members(ano)
+    from app.services.ingestion.history import has_complete_member_history
+
+    history_baseline_complete = has_complete_member_history(
+        db,
+        tipo_fonte="fre",
+        ano=ano,
+        member_names=required_members,
+        row_kind="raw_csv",
+    )
 
     try:
         remote_probe = (
@@ -2525,7 +2585,7 @@ def sincronizar_fre(
             else probe_remote_source(db, run=run, tipo_fonte="fre", ano=ano, source_url=url)
         )
         update_run_state(run, phase="acquire", remote_probe=remote_probe)
-        if remote_probe.get("decision") == "unchanged" and not force_reimport:
+        if remote_probe.get("decision") == "unchanged" and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -2572,7 +2632,7 @@ def sincronizar_fre(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        if anterior is not None and not force_reimport:
+        if anterior is not None and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -2595,7 +2655,6 @@ def sincronizar_fre(
             db.commit()
             return {"execucao_id": str(execucao.id), "status": "sem_alteracao"}
 
-        row_kind_map, required_members, optional_members = map_fre_members(ano)
         ingestion_file = register_file(
             db,
             ingestion_run=run,

@@ -64,6 +64,11 @@ from app.schemas.admin import (
     IngestionDispatchResponse,
     IngestionFailureAcknowledgement,
     IngestionFailureAcknowledgementRequest,
+    IngestionHistoryChangePage,
+    IngestionHistoryChangeSummary,
+    IngestionHistoryRecordPage,
+    IngestionHistoryVersion,
+    IngestionHistoryVersionPage,
     IngestionLogicalFileDetalhe,
     IngestionLogicalFileListResponse,
     IngestionLogicalMemberListResponse,
@@ -3237,6 +3242,336 @@ def listar_alteracoes(
             for item in itens
         ],
         paginacao=Paginacao(pagina=pagina, tamanho_pagina=tamanho_pagina, total=total),
+    )
+
+
+def _history_key_filter(value: str | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail="key deve ser um objeto JSON valido.") from exc
+    if not isinstance(parsed, dict) or not parsed:
+        raise HTTPException(status_code=422, detail="key deve ser um objeto JSON nao vazio.")
+    return parsed
+
+
+def _raise_history_http_error(exc: Exception) -> None:
+    if isinstance(exc, (OSError, EOFError)):
+        raise HTTPException(status_code=503, detail="artifact_store_indisponivel") from exc
+
+    code = str(exc)
+    if "checksum" in code.lower() or isinstance(exc, json.JSONDecodeError):
+        raise HTTPException(status_code=503, detail="artifact_historico_invalido") from exc
+    if code in {
+        "base_historica_ausente",
+        "versoes_incompativeis",
+        "contratos_de_comparacao_incompativeis",
+        "estrategias_de_identidade_incompativeis",
+        "cobertura_historica_incompleta",
+    }:
+        raise HTTPException(status_code=409, detail=code) from exc
+    if code == "versao_base_nao_encontrada":
+        raise HTTPException(status_code=404, detail=code) from exc
+    if code in {
+        "cursor_historico_invalido",
+        "file_id_invalido",
+        "run_id_invalido",
+        "member_name_invalido",
+        "change_type_invalido",
+        "tipo_de_alteracao_invalido",
+    }:
+        raise HTTPException(status_code=422, detail=code) from exc
+    raise HTTPException(status_code=422, detail="parametro_historico_invalido") from exc
+
+
+def _history_version_response(version: dict[str, Any]) -> IngestionHistoryVersion:
+    counts = version.get("counts") or {}
+    return IngestionHistoryVersion(
+        id=version["id"],
+        file_id=version["file_id"],
+        tipo_fonte=version["tipo_fonte"],
+        ano=version.get("ano"),
+        dataset=version.get("dataset"),
+        row_kind=version.get("row_kind"),
+        member_name=version["member_name"],
+        run_id=version.get("run_id"),
+        execucao_sincronizacao_id=version.get("execucao_sincronizacao_id"),
+        sha256=version["sha256"],
+        contrato_version=version.get("contract_version", version.get("contrato_version", "unknown")),
+        identity_strategy=version.get("identity_strategy", "content_hash_multiset"),
+        captured_at=version["captured_at"],
+        base_version_id=(
+            None
+            if version.get("is_base_snapshot")
+            else version.get("parent_version_id", version.get("base_version_id"))
+        ),
+        coverage=version["coverage"],
+        total_records=version.get("total_records", counts.get("records")),
+        change_summary=(
+            {}
+            if version.get("is_base_snapshot")
+            else version.get(
+                "change_summary",
+                {
+                    "added": counts.get("inserted", 0),
+                    "removed": counts.get("removed", 0),
+                    "updated": counts.get("updated", 0),
+                    "unchanged": counts.get("unchanged", 0),
+                },
+            )
+        ),
+        status=version.get("status", "published"),
+        is_base_snapshot=version.get("is_base_snapshot", False),
+    )
+
+
+def _history_record_response(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "natural_key": item.get("natural_key", {}),
+        "values": item.get("values", {}),
+        "occurrences": item.get("occurrences", 1),
+        "source_line": item.get("source_line"),
+        "source_file": item.get("source_file"),
+        "source_sha256": item.get("source_sha256"),
+    }
+
+
+def _history_change_response(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        item = item.__dict__
+    fields = item.get("fields", item.get("changed_fields", {}))
+    if isinstance(fields, dict):
+        changed_fields = [
+            {"path": path, "previous": values.get("before"), "current": values.get("after")}
+            for path, values in sorted(fields.items())
+        ]
+    else:
+        changed_fields = fields
+    change_type = item.get("change_type")
+    return {
+        "change_type": "added" if change_type == "inserted" else change_type,
+        "natural_key": item.get("natural_key", {}),
+        "previous": item.get("before", item.get("previous")),
+        "current": item.get("after", item.get("current")),
+        "changed_fields": changed_fields,
+        "previous_occurrences": item.get("previous_occurrences"),
+        "current_occurrences": item.get("current_occurrences"),
+    }
+
+
+@router.get(
+    "/historico/versoes",
+    response_model=IngestionHistoryVersionPage,
+    summary="Listar versoes historicas de arquivos ingeridos",
+    description=(
+        "Lista versoes de dados efetivamente capturadas pelo pipeline. Filtre por `file_id`, `run_id` ou SHA-256. "
+        "O cursor e opaco e deve ser reutilizado com os mesmos filtros. Um mesmo SHA-256 pode identificar mais de "
+        "uma versao publicada. `items` inclui o escopo (fonte, ano, arquivo, dataset e membro), run, hash, "
+        "contrato de comparacao, linhagem, cobertura, estado e contagens conhecidas. `next_cursor` permite continuar "
+        "a listagem e `total` informa o total conhecido. O endpoint descreve versoes ingeridas, nao deteccoes do scanner."
+    ),
+    responses=_RESPOSTA_TOKEN_INVALIDO,
+    operation_id="listarVersoesHistoricasIngestionAdmin",
+)
+def listar_versoes_historicas_ingestion(
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    file_id: Annotated[str | None, Query(description="ID estavel do arquivo logico, por exemplo `itr:2024:itr_cia_aberta_2024.zip`.")] = None,
+    run_id: Annotated[UUID | None, Query(description="UUID da IngestionRun que publicou a versao.")] = None,
+    sha256: Annotated[str | None, Query(pattern="^[0-9a-fA-F]{64}$", description="SHA-256 hexadecimal do artefato capturado.")] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco da pagina anterior.")] = None,
+    limit: Annotated[int, Query(ge=1, le=200, description="Quantidade maxima de versoes por pagina.")] = 100,
+) -> IngestionHistoryVersionPage:
+    from app.services.ingestion.history import list_history_versions
+
+    try:
+        result = list_history_versions(
+            db,
+            file_id=file_id,
+            run_id=None if run_id is None else str(run_id),
+            sha256=None if sha256 is None else sha256.lower(),
+            cursor=cursor,
+            limit=limit,
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    return IngestionHistoryVersionPage(
+        items=[_history_version_response(item) for item in result.get("items", [])],
+        next_cursor=result.get("next_cursor"),
+        total=result.get("total"),
+    )
+
+
+@router.get(
+    "/historico/versoes/{version_id}",
+    response_model=IngestionHistoryVersion,
+    summary="Detalhar uma versao historica",
+    description=(
+        "Retorna manifesto com identificadores de fonte, arquivo logico, membro, dataset e row_kind; "
+        "linhagem (`base_version_id`), hash, contrato de comparacao, estado, cobertura, contagem de registros e "
+        "resumo das mudancas em relacao a base adjacente quando conhecido. "
+        "O UUID identifica uma publicacao especifica, inclusive quando os bytes repetem um SHA anterior."
+    ),
+    responses={**_RESPOSTA_TOKEN_INVALIDO, 404: {"description": "Versao historica nao encontrada."}},
+    operation_id="detalharVersaoHistoricaIngestionAdmin",
+)
+def detalhar_versao_historica_ingestion(
+    version_id: Annotated[UUID, Path(description="UUID imutavel da versao historica.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+) -> IngestionHistoryVersion:
+    from app.services.ingestion.history import get_history_version
+
+    version = get_history_version(db, str(version_id))
+    if version is None:
+        raise HTTPException(status_code=404, detail="Versao historica nao encontrada.")
+    return _history_version_response(version)
+
+
+@router.get(
+    "/historico/versoes/{version_id}/registros",
+    response_model=IngestionHistoryRecordPage,
+    summary="Consultar registros normalizados de uma versao",
+    description=(
+        "Retorna os registros capturados para a versao indicada, normalizados ou brutos conforme `row_kind`. "
+        "`member_name` e opcional e, quando informado, deve corresponder ao membro do manifesto. "
+        "`key` deve ser um objeto JSON com a chave natural do dataset. "
+        "Cada item tem `natural_key`, `values` e `occurrences`; campos de proveniencia podem estar ausentes. "
+        "Para continuar a paginacao, reutilize o cursor com a mesma versao, membro e filtros. "
+        "A resposta devolve `coverage`, `items`, `next_cursor` e `total` quando conhecido."
+    ),
+    responses={
+        **_RESPOSTA_TOKEN_INVALIDO,
+        404: {"description": "Versao historica nao encontrada."},
+        409: {"description": "Versao nao possui valores consultaveis para o escopo solicitado."},
+        422: {"description": "Filtro de chave, membro ou cursor invalido."},
+        503: {"description": "Artifact Store temporariamente indisponivel."},
+    },
+    operation_id="listarRegistrosVersaoHistoricaIngestionAdmin",
+)
+def listar_registros_versao_historica_ingestion(
+    version_id: Annotated[UUID, Path(description="UUID imutavel da versao historica.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    member_name: Annotated[str | None, Query(description="Nome do membro CSV; quando omitido, usa o membro do manifesto.")] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco da pagina anterior.")] = None,
+    limit: Annotated[int, Query(ge=1, le=500, description="Quantidade maxima de registros por pagina.")] = 100,
+    key: Annotated[str | None, Query(description="Chave natural em JSON para buscar um registro especifico.")] = None,
+) -> IngestionHistoryRecordPage:
+    from app.services.ingestion.history import get_history_version, iter_history_records
+
+    version = get_history_version(db, str(version_id))
+    if version is None:
+        raise HTTPException(status_code=404, detail="Versao historica nao encontrada.")
+    resolved_member_name = member_name or version["member_name"]
+    if resolved_member_name != version["member_name"]:
+        raise HTTPException(status_code=422, detail="member_name nao pertence a versao informada.")
+    try:
+        result = iter_history_records(
+            db,
+            str(version_id),
+            resolved_member_name,
+            cursor=cursor,
+            limit=limit,
+            key_filter=_history_key_filter(key),
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    result["items"] = [_history_record_response(item) for item in result.get("items", [])]
+    return IngestionHistoryRecordPage(
+        version_id=str(version_id),
+        member_name=resolved_member_name,
+        coverage=version["coverage"],
+        **result,
+    )
+
+
+@router.get(
+    "/historico/versoes/{version_id}/alteracoes",
+    response_model=IngestionHistoryChangePage,
+    summary="Comparar duas versoes historicas",
+    description=(
+        "Compara a versao alvo com sua base completa comparavel anterior ou com `base_version_id`, "
+        "que deve ser ancestral na linhagem da versao alvo e pertencer ao mesmo escopo e contrato. "
+        "Mudancas sao pareadas pela chave natural e pelos valores normalizados. Inclui inclusoes, retiradas e "
+        "alteracoes com `natural_key`, `previous`, `current` e `changed_fields`. O valor `added` filtra inclusoes; "
+        "`variants_changed` sinaliza multiplas variantes da mesma identidade e pode conter listas anteriores/atuais. "
+        "A linha CSV e proveniencia e nao define identidade. `summary` apresenta contagens somente quando conhecidas. "
+        "`member_name` e opcional e, quando informado, deve corresponder ao membro do manifesto. `key` e um objeto JSON com a chave natural. "
+        "Um resultado vazio significa que a comparacao valida nao encontrou mudancas."
+    ),
+    responses={
+        **_RESPOSTA_TOKEN_INVALIDO,
+        404: {"description": "Versao historica nao encontrada."},
+        409: {"description": "A versao nao tem base compativel ou cobertura suficiente para inferir a comparacao."},
+        422: {"description": "Versao base, membro, tipo de mudanca ou cursor invalido."},
+        503: {"description": "Artifact Store temporariamente indisponivel."},
+    },
+    operation_id="listarAlteracoesVersaoHistoricaIngestionAdmin",
+)
+def listar_alteracoes_versao_historica_ingestion(
+    version_id: Annotated[UUID, Path(description="UUID da versao alvo.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    member_name: Annotated[str | None, Query(description="Nome do membro CSV; quando omitido, usa o membro do manifesto.")] = None,
+    base_version_id: Annotated[
+        UUID | None,
+        Query(description="UUID da versao base explicita; deve ser ancestral na linhagem da versao alvo."),
+    ] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco; reutilize com a mesma versao, base e filtros.")] = None,
+    limit: Annotated[int, Query(ge=1, le=500, description="Quantidade maxima de alteracoes por pagina.")] = 100,
+    change_type: Annotated[str | None, Query(pattern="^(added|removed|updated|variants_changed)$", description="Filtrar por inclusao, retirada, alteracao ou variantes de uma mesma identidade.")] = None,
+    key: Annotated[str | None, Query(description="Chave natural em JSON para localizar um registro.")] = None,
+) -> IngestionHistoryChangePage:
+    from app.services.ingestion.history import get_history_version, iter_history_changes
+
+    version = get_history_version(db, str(version_id))
+    if version is None:
+        raise HTTPException(status_code=404, detail="Versao historica nao encontrada.")
+    resolved_member_name = member_name or version["member_name"]
+    if resolved_member_name != version["member_name"]:
+        raise HTTPException(status_code=422, detail="member_name nao pertence a versao informada.")
+    service_change_type = "inserted" if change_type == "added" else change_type
+    try:
+        result = iter_history_changes(
+            db,
+            str(version_id),
+            resolved_member_name,
+            base_version_id=None if base_version_id is None else str(base_version_id),
+            cursor=cursor,
+            limit=limit,
+            change_type=service_change_type,
+            key_filter=_history_key_filter(key),
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    result["items"] = [_history_change_response(item) for item in result.get("items", [])]
+    result = dict(result)
+    summary = result.pop("summary", None) or {}
+    if not summary and base_version_id is None and not version.get("is_base_snapshot"):
+        summary = version.get("counts", {})
+    if summary:
+        summary = {
+            "added": summary.get("added", summary.get("inserted", 0)),
+            "removed": summary.get("removed", 0),
+            "updated": summary.get("updated", 0),
+            "unchanged": summary.get("unchanged"),
+        }
+    effective_base_version_id = (
+        str(base_version_id)
+        if base_version_id is not None
+        else None if version.get("is_base_snapshot") else version.get("parent_version_id")
+    )
+    summary_model = IngestionHistoryChangeSummary(**summary) if summary else None
+    return IngestionHistoryChangePage(
+        version_id=str(version_id),
+        base_version_id=effective_base_version_id,
+        member_name=resolved_member_name,
+        coverage=version["coverage"],
+        summary=summary_model,
+        **result,
     )
 
 

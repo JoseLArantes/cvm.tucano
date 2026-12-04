@@ -55,6 +55,25 @@ class ZipIngestionSpec:
     commit_after_process: bool = True
 
 
+def _capturar_historico_generico(
+    db: Session,
+    *,
+    run: IngestionRun,
+    member_name: str,
+    member_payload: bytes,
+    member_sha256: str,
+) -> None:
+    from app.services.ingestion.history import record_raw_csv_history
+
+    record_raw_csv_history(
+        db,
+        run=run,
+        member_name=member_name,
+        payload=member_payload,
+        source_sha256=member_sha256,
+    )
+
+
 def process_zip_members(
     db: Session,
     *,
@@ -107,6 +126,19 @@ def process_zip_members(
             current_run_id=run.id,
             member_name=member_name,
         )
+        normalized_history_ready = True
+        if dataset is not None and dataset.status_suporte == "suportado":
+            from app.services.ingestion.history import has_complete_member_history
+
+            normalized_row_kind = dataset.row_kind or spec.row_kind_by_member.get(member_name)
+            if normalized_row_kind is not None:
+                normalized_history_ready = has_complete_member_history(
+                    db,
+                    tipo_fonte=spec.tipo_fonte,
+                    ano=spec.ano,
+                    member_names=(member_name,),
+                    row_kind=normalized_row_kind,
+                )
         if member_has_successful_match(
             db,
             tipo_fonte=spec.tipo_fonte,
@@ -114,7 +146,14 @@ def process_zip_members(
             member_name=member_name,
             member_sha256=hashlib.sha256(member_payload).hexdigest(),
             current_run_id=run.id,
-        ):
+        ) and normalized_history_ready:
+            _capturar_historico_generico(
+                db,
+                run=run,
+                member_name=member_name,
+                member_payload=member_payload,
+                member_sha256=hashlib.sha256(member_payload).hexdigest(),
+            )
             members_skipped += 1
             record_member_snapshot(
                 db,
@@ -208,6 +247,13 @@ def process_zip_members(
                 ano=spec.ano,
                 reconcile_required=previous_snapshot is not None,
             ),
+        )
+        _capturar_historico_generico(
+            db,
+            run=run,
+            member_name=member_name,
+            member_payload=member_payload,
+            member_sha256=member.member_sha256,
         )
         member_atual = db.get(IngestionFileMember, member.id)
         if member_atual is not None:

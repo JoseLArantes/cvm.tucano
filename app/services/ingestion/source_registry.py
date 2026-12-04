@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from app.services.financeiro_mapas import arquivos_demonstracao
@@ -8,6 +8,45 @@ from app.services.financeiro_mapas import arquivos_demonstracao
 FonteChave = Literal["cadastro", "dfp", "itr", "fre", "fca", "ipe", "cgvn", "vlmo", "fii"]
 TipoDistribuicao = Literal["csv_unico", "zip_anual"]
 StatusSuporte = Literal["suportado", "pendente_mapeamento"]
+EstrategiaIdentidadeHistorico = Literal["natural_key", "content_hash_multiset"]
+ProjecaoHistorico = Literal["normalized_values", "raw_csv_cells", "raw_text_fields"]
+EvidenciaCoberturaHistorico = Literal["all_source_rows_valid", "all_source_rows_decoded"]
+PoliticaVariantesHistorico = Literal["group_by_identity_without_positional_pairing", "preserve_content_occurrences"]
+PoliticaAusenciaHistorico = Literal["infer_removed_only_with_complete_coverage"]
+PoliticaVazioHistorico = Literal["partial", "complete"]
+OrigemPoliticaHistorico = Literal[
+    "dataset_contract",
+    "catalog_fallback",
+    "auxiliary_contract",
+    "unknown_member_fallback",
+    "adapter_contract",
+]
+
+
+@dataclass(frozen=True)
+class PoliticaHistoricoDataset:
+    """Comparison contract for one normalized or raw dataset representation."""
+
+    estrategia_identidade: EstrategiaIdentidadeHistorico
+    contrato_chave: str
+    campos_chave: tuple[str, ...]
+    projecao_valores: ProjecaoHistorico
+    evidencia_cobertura_completa: EvidenciaCoberturaHistorico
+    politica_variantes: PoliticaVariantesHistorico
+    politica_ausencia: PoliticaAusenciaHistorico
+    politica_arquivo_vazio: PoliticaVazioHistorico
+    versao_contrato: str
+    origem: OrigemPoliticaHistorico
+
+
+@dataclass(frozen=True)
+class RegistroPoliticaHistorico:
+    fonte: str
+    dataset: str
+    member_name_template: str
+    row_kind: str
+    obrigatorio: bool
+    politica: PoliticaHistoricoDataset
 
 
 @dataclass(frozen=True)
@@ -25,6 +64,14 @@ class DatasetFonte:
     delivery_index_role: str = "auto"
     header_compatibility: str = "strict"
     reconcile_policy: str = "member_replace"
+    politica_historico: PoliticaHistoricoDataset = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "politica_historico",
+            _politica_historico_dataset(row_kind=self.row_kind, normalizador=self.normalizador),
+        )
 
     def render_member_name(self, *, ano: int | None) -> str:
         if "{ano}" in self.member_name_template:
@@ -32,6 +79,332 @@ class DatasetFonte:
                 raise ValueError("ano_obrigatorio_para_member_template")
             return self.member_name_template.format(ano=ano)
         return self.member_name_template
+
+
+def _politica_historico(
+    *,
+    estrategia: EstrategiaIdentidadeHistorico,
+    contrato_chave: str,
+    campos_chave: tuple[str, ...],
+    projecao: ProjecaoHistorico,
+    variantes: PoliticaVariantesHistorico,
+    versao: str,
+    origem: OrigemPoliticaHistorico,
+) -> PoliticaHistoricoDataset:
+    return PoliticaHistoricoDataset(
+        estrategia_identidade=estrategia,
+        contrato_chave=contrato_chave,
+        campos_chave=campos_chave,
+        projecao_valores=projecao,
+        evidencia_cobertura_completa=(
+            "all_source_rows_valid" if projecao == "normalized_values" else "all_source_rows_decoded"
+        ),
+        politica_variantes=variantes,
+        politica_ausencia="infer_removed_only_with_complete_coverage",
+        politica_arquivo_vazio="partial",
+        versao_contrato=versao,
+        origem=origem,
+    )
+
+
+_POLITICAS_CHAVE_NATURAL_HISTORICO: dict[str, PoliticaHistoricoDataset] = {
+    "cadastro_registro_cvm": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="cadastro.fonte_cadastro_codigo_cvm_ou_cnpj_origem",
+        campos_chave=("fonte_cadastro", "codigo_cvm", "cnpj_companhia"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="cadastro-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "dfp_documento": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.documento-v1",
+        campos_chave=("tipo_formulario", "id_documento", "versao", "data_referencia"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "itr_documento": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.documento-v1",
+        campos_chave=("tipo_formulario", "id_documento", "versao", "data_referencia"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "dfp_demonstracao": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.demonstracao-v1",
+        campos_chave=(
+            "tipo_formulario", "tipo_demonstracao", "escopo_demonstracao", "cnpj_companhia",
+            "data_referencia", "versao", "grupo_demonstracao", "ordem_exercicio",
+            "data_inicio_exercicio", "data_fim_exercicio", "codigo_conta", "coluna_df",
+        ),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "itr_demonstracao": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.demonstracao-v1",
+        campos_chave=(
+            "tipo_formulario", "tipo_demonstracao", "escopo_demonstracao", "cnpj_companhia",
+            "data_referencia", "versao", "grupo_demonstracao", "ordem_exercicio",
+            "data_inicio_exercicio", "data_fim_exercicio", "codigo_conta", "coluna_df",
+        ),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "dfp_composicao_capital": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.composicao_capital-v1",
+        campos_chave=("tipo_formulario", "cnpj_companhia", "data_referencia", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "itr_composicao_capital": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.composicao_capital-v1",
+        campos_chave=("tipo_formulario", "cnpj_companhia", "data_referencia", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "dfp_parecer": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.parecer-v1",
+        campos_chave=(
+            "tipo_formulario", "cnpj_companhia", "data_referencia", "versao",
+            "tipo_relatorio_auditor", "tipo_parecer_declaracao", "numero_item_parecer_declaracao",
+        ),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "itr_parecer": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="financeiro.parecer-v1",
+        campos_chave=(
+            "tipo_formulario", "cnpj_companhia", "data_referencia", "versao",
+            "tipo_relatorio_auditor", "tipo_parecer_declaracao", "numero_item_parecer_declaracao",
+        ),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="financial-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "fre_documento": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="fre.documento-v1",
+        campos_chave=("id_documento", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="fre-v1",
+        origem="dataset_contract",
+    ),
+    "fca_documento": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="fca.documento-v1",
+        campos_chave=("id_documento", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="fca-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "cgvn_documento": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="cgvn.documento-v1",
+        campos_chave=("id_documento", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="cgvn-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "cgvn_pratica": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="cgvn.pratica-v1",
+        campos_chave=("cnpj_companhia", "data_referencia", "id_documento", "versao", "id_item"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="cgvn-normalized-v1",
+        origem="dataset_contract",
+    ),
+    "fii_geral": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="fii.informe-secao-v1",
+        campos_chave=("cnpj", "tipo", "data_referencia", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="fii-informe-v2",
+        origem="dataset_contract",
+    ),
+    "fii_complemento": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="fii.informe-secao-v1",
+        campos_chave=("cnpj", "tipo", "data_referencia", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="fii-informe-v2",
+        origem="dataset_contract",
+    ),
+    "fii_ativo_passivo": _politica_historico(
+        estrategia="natural_key",
+        contrato_chave="fii.informe-secao-v1",
+        campos_chave=("cnpj", "tipo", "data_referencia", "versao"),
+        projecao="normalized_values",
+        variantes="group_by_identity_without_positional_pairing",
+        versao="fii-informe-v2",
+        origem="dataset_contract",
+    ),
+}
+
+
+def _versao_historico_por_row_kind(row_kind: str | None, normalizador: str | None) -> str:
+    if row_kind is None or normalizador is None:
+        return "raw-csv-v1"
+    for prefix, version in (
+        ("dfp_", "financial-normalized-v1"),
+        ("itr_", "financial-normalized-v1"),
+        ("fre_", "fre-v1"),
+        ("fca_", "fca-normalized-v1"),
+        ("ipe_", "ipe-normalized-v1"),
+        ("vlmo_", "vlmo-normalized-v1"),
+        ("cgvn_", "cgvn-normalized-v1"),
+        ("fii_", "fii-informe-v2"),
+        ("cadastro_", "cadastro-normalized-v1"),
+    ):
+        if row_kind.startswith(prefix):
+            return version
+    return "normalized-record-v1"
+
+
+def _politica_historico_dataset(*, row_kind: str | None, normalizador: str | None) -> PoliticaHistoricoDataset:
+    politica = _POLITICAS_CHAVE_NATURAL_HISTORICO.get(row_kind or "")
+    if politica is not None:
+        return politica
+    projecao: ProjecaoHistorico = "normalized_values" if normalizador is not None else "raw_csv_cells"
+    return _politica_historico(
+        estrategia="content_hash_multiset",
+        contrato_chave="canonical-semantic-sha256-occurrences",
+        campos_chave=(),
+        projecao=projecao,
+        variantes="preserve_content_occurrences",
+        versao=_versao_historico_por_row_kind(row_kind, normalizador),
+        origem="catalog_fallback",
+    )
+
+
+_POLITICA_RAW_CSV = _politica_historico(
+    estrategia="content_hash_multiset",
+    contrato_chave="raw-csv-canonical-row-sha256-occurrences",
+    campos_chave=(),
+    projecao="raw_csv_cells",
+    variantes="preserve_content_occurrences",
+    versao="raw-csv-v1",
+    origem="catalog_fallback",
+)
+_POLITICA_RAW_TEXT = _politica_historico(
+    estrategia="content_hash_multiset",
+    contrato_chave="raw-text-fields-sha256-occurrences",
+    campos_chave=(),
+    projecao="raw_text_fields",
+    variantes="preserve_content_occurrences",
+    versao="raw-delimited-text-v1",
+    origem="catalog_fallback",
+)
+
+
+_POLITICAS_AUXILIARES_HISTORICO: tuple[RegistroPoliticaHistorico, ...] = (
+    RegistroPoliticaHistorico("isin", "isin_emissores_raw", "EMISSOR.txt", "raw_text", True, _POLITICA_RAW_TEXT),
+    RegistroPoliticaHistorico("isin", "isin_referencias_raw", "NUMERACA.TXT", "raw_text", True, _POLITICA_RAW_TEXT),
+    RegistroPoliticaHistorico(
+        "isin", "isin_emissores", "EMISSOR.txt", "isin_emissor", True,
+        _politica_historico(
+            estrategia="natural_key", contrato_chave="isin.codigo_emissor-v1", campos_chave=("codigo_emissor",),
+            projecao="normalized_values", variantes="group_by_identity_without_positional_pairing",
+            versao="isin-normalized-v1", origem="auxiliary_contract",
+        ),
+    ),
+    RegistroPoliticaHistorico(
+        "isin", "isin_referencias", "NUMERACA.TXT", "isin_referencia", True,
+        _politica_historico(
+            estrategia="natural_key", contrato_chave="isin.codigo_isin-v1", campos_chave=("codigo_isin",),
+            projecao="normalized_values", variantes="group_by_identity_without_positional_pairing",
+            versao="isin-normalized-v1", origem="auxiliary_contract",
+        ),
+    ),
+)
+
+
+def listar_politicas_historico() -> list[RegistroPoliticaHistorico]:
+    """Return a resolved policy for every catalog dataset, plus ISIN inputs."""
+    registrations = [
+        RegistroPoliticaHistorico(
+            fonte=fonte.fonte,
+            dataset=dataset.dataset,
+            member_name_template=dataset.member_name_template,
+            row_kind=dataset.row_kind or "raw_csv",
+            obrigatorio=dataset.obrigatorio,
+            politica=dataset.politica_historico,
+        )
+        for fonte in _FONTES
+        for dataset in fonte.datasets
+    ]
+    return registrations + list(_POLITICAS_AUXILIARES_HISTORICO)
+
+
+def politica_historico_para_captura(
+    *,
+    fonte: str,
+    row_kind: str,
+    member_name: str,
+    ano: int | None,
+    dataset: str | None = None,
+) -> PoliticaHistoricoDataset:
+    """Resolve a catalog policy or a declared safe fallback for runtime members."""
+    for registration in _POLITICAS_AUXILIARES_HISTORICO:
+        if registration.fonte == fonte and registration.row_kind == row_kind:
+            if registration.member_name_template == member_name or registration.dataset == dataset:
+                return registration.politica
+
+    if row_kind == "raw_csv":
+        return _POLITICA_RAW_CSV
+    if row_kind == "raw_text":
+        return _POLITICA_RAW_TEXT
+
+    for source in _FONTES:
+        if source.fonte != fonte:
+            continue
+        for candidate in source.datasets:
+            if row_kind == candidate.row_kind and row_kind is not None:
+                return candidate.politica_historico
+            if dataset == candidate.dataset and row_kind == candidate.row_kind:
+                return candidate.politica_historico
+            if ("{ano}" not in candidate.member_name_template or ano is not None) and (
+                candidate.render_member_name(ano=ano) == member_name and candidate.row_kind == row_kind
+            ):
+                return candidate.politica_historico
+
+    projection: ProjecaoHistorico = "raw_csv_cells" if row_kind in {"raw_csv", "raw_text"} else "normalized_values"
+    return _politica_historico(
+        estrategia="content_hash_multiset",
+        contrato_chave="canonical-semantic-sha256-occurrences",
+        campos_chave=(),
+        projecao=projection,
+        variantes="preserve_content_occurrences",
+        versao="raw-csv-v1" if projection == "raw_csv_cells" else "normalized-record-v1",
+        origem="unknown_member_fallback",
+    )
 
 
 @dataclass(frozen=True)

@@ -84,6 +84,21 @@ from app.services.sincronizacao_fre import _agora, _digitos, _equivalente, _regi
 
 _BATCH_COMMIT_LINHAS = 5000
 _PROMOTE_CHUNK_SIZE = 1000
+_HISTORY_BATCH_SIZE = 1000
+_HISTORY_METADATA_FIELDS = {
+    "linha_origem", "linha", "arquivo_origem", "hash_origem", "hash_sem_mercado", "row_fingerprint",
+    "ano_origem", "companhia_id",
+}
+
+
+def _fca_history_values(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
+
+
+def _fca_document_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    return {"id_documento": row.get("id_documento"), "versao": row.get("versao")}
+
+
 _PROMOTED_ROW_KINDS = {
     "fca_documento",
     "fca_geral",
@@ -1033,6 +1048,8 @@ def _process_fca_member(
     chunk_size: int | None = None,
     member_type_map: dict[str, str] | None = None,
 ) -> None:
+    from app.services.ingestion.history import HistoryWriter
+
     _, local_member_type_map, _, _ = map_fca_members(ano)
     member_type_map = member_type_map or local_member_type_map
     current_row_kinds_by_model: dict[type[Any], set[str]] = {}
@@ -1049,6 +1066,9 @@ def _process_fca_member(
         return
 
     tipo = member_type_map[member.member_name]
+    history_writers: dict[str, Any] = {}
+    history_batches: dict[str, list[dict[str, Any]]] = {}
+    rejected_before = contadores["rejeitados"]
     if first_rows:
         first_model, _, _, _ = _fca_promotion_spec(first_rows[0].row_kind, {})
         if first_model is not None:
@@ -1090,6 +1110,25 @@ def _process_fca_member(
                 )
                 contadores["rejeitados"] += 1
                 continue
+
+            writer = history_writers.get(row_kind)
+            if writer is None:
+                writer = HistoryWriter(
+                    db,
+                    run=run,
+                    member_name=member.member_name,
+                    source_sha256=member.member_sha256,
+                    contract_version="fca-normalized-v1",
+                    row_kind=row_kind,
+                    natural_key_fn=_fca_document_history_key if row_kind == "fca_documento" else None,
+                )
+                history_writers[row_kind] = writer
+                history_batches[row_kind] = []
+            history_batch = history_batches[row_kind]
+            history_batch.append(_fca_history_values(dados))
+            if len(history_batch) >= _HISTORY_BATCH_SIZE:
+                writer.write_rows(history_batch)
+                history_batch.clear()
 
             natural_key = build_natural_key(row_kind, dados)
             duplicate_result = classify_duplicate(
@@ -1224,6 +1263,13 @@ def _process_fca_member(
         )
     if reconciled_deleted:
         contadores["reconciled_deleted"] = contadores.get("reconciled_deleted", 0) + reconciled_deleted
+    complete = contadores["rejeitados"] == rejected_before
+    for row_kind, writer in history_writers.items():
+        pending = history_batches[row_kind]
+        if pending:
+            writer.write_rows(pending)
+        writer.finalize(complete=complete, coverage_message=None if complete else "linhas_rejeitadas")
+        writer.close()
 
 
 def _ordered_fca_members(payload: bytes, *, ano: int) -> list[tuple[str, bytes]]:
@@ -1261,6 +1307,16 @@ def sincronizar_fca(
     )
     db.commit()
     db.refresh(run)
+    row_kind_map, _, required_members, optional_members = map_fca_members(ano)
+    from app.services.ingestion.history import has_complete_member_history
+
+    history_baseline_complete = has_complete_member_history(
+        db,
+        tipo_fonte="fca",
+        ano=ano,
+        member_names=required_members,
+        row_kind="raw_csv",
+    )
 
     try:
         remote_probe = (
@@ -1275,7 +1331,7 @@ def sincronizar_fca(
             )
         )
         update_run_state(run, phase="acquire", remote_probe=remote_probe)
-        if remote_probe.get("decision") == "unchanged" and not force_reimport:
+        if remote_probe.get("decision") == "unchanged" and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -1322,7 +1378,7 @@ def sincronizar_fca(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        if anterior is not None and not force_reimport:
+        if anterior is not None and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -1345,7 +1401,6 @@ def sincronizar_fca(
             db.commit()
             return {"execucao_id": str(execucao.id), "status": "sem_alteracao"}
 
-        row_kind_map, _, required_members, optional_members = map_fca_members(ano)
         ingestion_file = register_file(
             db, ingestion_run=run, source_url=url, source_filename=arquivo_zip, payload=payload, is_zip=True
         )
@@ -1382,8 +1437,25 @@ def sincronizar_fca(
             optional_members=optional_members,
         )
 
+        from app.services.ingestion.history import has_complete_member_history, record_raw_csv_history
+
         for member_name, member_payload in _ordered_fca_members(payload, ano=ano):
             staged_names.add(member_name)
+            record_raw_csv_history(
+                db,
+                run=run,
+                member_name=member_name,
+                payload=member_payload,
+                source_sha256=hashlib.sha256(member_payload).hexdigest(),
+                logical_file=arquivo_zip,
+            )
+            normalized_history_ready = has_complete_member_history(
+                db,
+                tipo_fonte="fca",
+                ano=ano,
+                member_names=(member_name,),
+                row_kind=row_kind_map.get(member_name),
+            )
             if member_has_successful_match(
                 db,
                 tipo_fonte="fca",
@@ -1391,7 +1463,7 @@ def sincronizar_fca(
                 member_name=member_name,
                 member_sha256=hashlib.sha256(member_payload).hexdigest(),
                 current_run_id=run.id,
-            ):
+            ) and normalized_history_ready:
                 membros_inalterados += 1
                 lifecycle = capture_member_lifecycle_snapshot(
                     db,

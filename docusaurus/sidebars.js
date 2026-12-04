@@ -80,6 +80,7 @@ const sidebars = {
         'ingestion/monitoring',
         'ingestion/quarantine',
         'ingestion/identity',
+        'ingestion/version-history',
         'ingestion/updates-service',
       ],
     },

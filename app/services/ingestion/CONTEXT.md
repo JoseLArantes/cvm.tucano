@@ -17,6 +17,13 @@ This context covers the priority pipeline that acquires, normalizes, stores, and
 - **IngestionRun** means the v2 operational run for one source artifact.
 - **ExecucaoSincronizacao** means the synchronization execution record used as a primary operational state source.
 - **Member** means a CSV file inside a CVM ZIP artifact.
+- **Ingestion Data Version** means an immutable capture of comparable values for one source scope under a declared comparison contract. It is distinct from an `IngestionRun` and from the observation of remote artifact metadata.
+- **Snapshot** means the recoverable set of source values captured for a dataset or member at one version, including records later removed from the current canonical state.
+- **Comparison Identity** means the stable identity used to match source records between versions. It is independent from row position, processing metadata, and the source artifact checksum.
+- **Value Projection** means the fields retained as comparable source values, with provenance and processing lineage kept outside that comparison payload.
+- **Coverage Evidence** means the dataset-specific proof required to call a captured version complete: all source rows must normalize as valid records, or raw rows must be fully decoded when no normalization is part of the representation.
+- **Occurrence Comparison** means comparing a multiset of canonical record contents when no safe stable key is known; identical duplicates retain their count and are never paired by row position.
+- **Version Coverage** means evidence that the full dataset scope was captured. Only complete coverage can support inferring that a record was removed; partial, rejected, truncated, or unauthorized-empty captures cannot.
 - **Reusable member result** means a previously successful member execution that can be reused by `member_sha256` in a later rerun, even if the yearly ZIP parent execution that originally contained it ended in failure.
 - **Header seed** means the compact set of previously promoted document identities used to resolve company identity during isolated member replay.
 - **Generic Row Staging** means loading raw CSV rows into `ingestion_rows` before validation and promotion. It is reserved for sources and error paths that still need row-level relational diagnostics.

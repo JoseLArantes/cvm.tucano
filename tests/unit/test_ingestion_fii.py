@@ -10,7 +10,9 @@ from celery.schedules import crontab
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.models.fii import FiiInformeAtivoPassivo, FiiInformeComplemento, FiiInformeGeral
+from app.models.ingestion import IngestionHistoryVersion
 from app.models.ingestion_queue import IngestionQueueItem
 from app.models.sincronizacao import ExecucaoSincronizacao, HistoricoAlteracaoCampo
 from app.services.ingestion import fii as fii_service
@@ -109,6 +111,66 @@ def test_fii_parser_accepts_official_historical_layout_families(
     assert members["geral"][1][0]["tipo"] == "fundo"
     assert members["geral"][1][0]["cnpj"] == "12345678000190"
     assert members["complemento"][1][0]["values"]["Patrimonio_Liquido"] == Decimal("100.25")
+
+
+def test_fii_ingestion_persists_raw_and_normalized_history_and_reuses_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    db_session: Session,
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(fii_service, "SessionLocal", lambda: db_session)
+
+    class Response:
+        content = _zip(2026)
+
+        @staticmethod
+        def raise_for_status() -> None:
+            return None
+
+    monkeypatch.setattr(httpx, "get", lambda *_args, **_kwargs: Response())
+
+    first = fii_service.processar_informe_fii(ano=2026, task_id="fii-history-first")
+
+    assert first["status"] == "sucesso"
+    versions = db_session.scalars(
+        select(IngestionHistoryVersion).where(
+            IngestionHistoryVersion.tipo_fonte == "fii",
+            IngestionHistoryVersion.ano == 2026,
+        )
+    ).all()
+    assert {version.row_kind for version in versions} == {
+        "raw_csv",
+        "fii_geral",
+        "fii_complemento",
+        "fii_ativo_passivo",
+    }
+
+    from app.services.ingestion.history import get_history_version, iter_history_records
+
+    raw = next(
+        version
+        for version in versions
+        if version.row_kind == "raw_csv" and "_geral_" in version.membro
+    )
+    raw_records = iter_history_records(db_session, str(raw.id), raw.membro)
+    assert raw_records["items"][0]["values"] == {
+        "record_type": "header",
+        "fields": [
+            "Tipo_Fundo_Classe",
+            "CNPJ_Fundo_Classe",
+            "Data_Referencia",
+            "Versao",
+            "Nome_Fundo_Classe",
+            "Quantidade_Cotas_Emitidas",
+        ],
+    }
+    assert get_history_version(db_session, str(raw.id)) is not None
+
+    second = fii_service.processar_informe_fii(ano=2026, task_id="fii-history-second")
+
+    assert second["status"] == "sem_alteracao"
 
 
 def test_fii_financial_variants_resolve_identical_rows_and_keep_conflicts(db_session: Session) -> None:

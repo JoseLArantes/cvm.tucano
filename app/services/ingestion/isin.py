@@ -18,6 +18,8 @@ from app.models.sincronizacao import ExecucaoSincronizacao
 from app.services.ingestion.cnpj_registry import cnpj_tem_digitos_validos
 from app.services.ingestion.staging import create_run, update_run_state
 
+_HISTORY_BATCH_SIZE = 1000
+
 
 def _lock(db: Session) -> None:
     if db.get_bind().dialect.name == "postgresql":
@@ -29,6 +31,14 @@ def _isin_valido(value: str) -> bool:
         return False
     digits = "".join(char if char.isdigit() else str(ord(char) - 55) for char in value)
     return sum(sum(int(d) for d in str(int(char) * (1 + index % 2))) for index, char in enumerate(reversed(digits))) % 10 == 0
+
+
+def _isin_emissor_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    return {"codigo_emissor": row.get("codigo_emissor")}
+
+
+def _isin_reference_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    return {"codigo_isin": row.get("codigo_isin")}
 
 
 def materializar_isin(db: Session) -> int:
@@ -85,6 +95,7 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
     execucao.mensagem_erro = None
     execucao.finalizada_em = None
     db.commit()
+    history_writers: dict[str, Any] = {}
     try:
         client = boto3.client("s3", endpoint_url=settings.radar_cvm_r2_endpoint_url, region_name=settings.radar_cvm_r2_region,
                               aws_access_key_id=settings.radar_cvm_r2_access_key_id, aws_secret_access_key=settings.radar_cvm_r2_secret_access_key)
@@ -92,11 +103,13 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
         emissores: dict[str, str] = {}
         referencias: dict[str, str] = {}
         lidas = rejeitadas = 0
+        emissor_incompleto = False
+        numeracao_incompleta = False
         for key in ("emissores/EMISSOR.txt", "emissores/NUMERACA.TXT"):
             response = client.get_object(Bucket=settings.radar_cvm_r2_bucket, Key=key)
             body = response["Body"]
             digest = hashlib.sha256()
-            # StreamingBody is read in bounded chunks, with CSV parsing from a temporary file.
+            # Keep the download bounded in memory while parsing the source file.
             import tempfile
             with tempfile.TemporaryFile(mode="w+b") as tmp:
                 for chunk in body.iter_chunks(chunk_size=1024 * 1024):
@@ -104,8 +117,27 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
                     tmp.write(chunk)
                 tmp.seek(0)
                 reader = csv.reader(io.TextIOWrapper(tmp, encoding="utf-8-sig", newline=""), strict=True)
+                member_name = key.rsplit("/", 1)[-1]
+                from app.services.ingestion.history import HistoryWriter
+
+                raw_writer = HistoryWriter(
+                    db,
+                    run=run,
+                    member_name=member_name,
+                    source_sha256=digest.hexdigest(),
+                    contract_version="raw-delimited-text-v1",
+                    row_kind="raw_text",
+                    logical_file=member_name,
+                    dataset=f"isin_{member_name.lower().replace('.', '_')}_raw",
+                )
+                history_writers[f"raw:{member_name}"] = raw_writer
+                raw_batch: list[dict[str, Any]] = []
                 for row in reader:
                     lidas += 1
+                    raw_batch.append({"fields": row})
+                    if len(raw_batch) >= _HISTORY_BATCH_SIZE:
+                        raw_writer.write_rows(raw_batch)
+                        raw_batch.clear()
                     if key.endswith("EMISSOR.txt"):
                         if len(row) < 3 or re.fullmatch(r"[A-Z0-9]{4}", row[0]) is None:
                             raise ValueError("Leiaute de emissor invalido")
@@ -113,6 +145,8 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
                             if row[0] in emissores and emissores[row[0]] != row[2]:
                                 raise ValueError("Emissor com CNPJs conflitantes")
                             emissores[row[0]] = row[2]
+                        else:
+                            emissor_incompleto = True
                     else:
                         if len(row) < 44:
                             raise ValueError("Leiaute de numeracao invalido")
@@ -121,14 +155,51 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
                         cnpj = emissores.get(row[3])
                         if not cnpj or not _isin_valido(row[2]):
                             rejeitadas += 1
+                            numeracao_incompleta = True
                             continue
                         if row[2] in referencias and referencias[row[2]] != cnpj:
                             raise ValueError("ISIN associado a CNPJs conflitantes")
                         referencias[row[2]] = cnpj
+                if raw_batch:
+                    raw_writer.write_rows(raw_batch)
+                raw_writer.finalize(complete=True)
             body.close()
             digests.append(digest.hexdigest())
         if not referencias:
             raise ValueError("Nenhum vinculo ISIN valido encontrado")
+
+        emitter_writer = HistoryWriter(
+            db,
+            run=run,
+            member_name="EMISSOR.txt",
+            source_sha256=digests[0],
+            contract_version="isin-normalized-v1",
+            row_kind="isin_emissor",
+            logical_file="EMISSOR.txt",
+            dataset="isin_emissores",
+            natural_key_fn=_isin_emissor_history_key,
+        )
+        emitter_writer.write_rows(
+            {"codigo_emissor": codigo, "cnpj_companhia": cnpj}
+            for codigo, cnpj in emissores.items()
+        )
+        history_writers["EMISSOR.txt"] = emitter_writer
+        reference_writer = HistoryWriter(
+            db,
+            run=run,
+            member_name="NUMERACA.TXT",
+            source_sha256=digests[1],
+            contract_version="isin-normalized-v1",
+            row_kind="isin_referencia",
+            logical_file="NUMERACA.TXT",
+            dataset="isin_referencias",
+            natural_key_fn=_isin_reference_history_key,
+        )
+        reference_writer.write_rows(
+            {"codigo_isin": codigo_isin, "cnpj_companhia": cnpj}
+            for codigo_isin, cnpj in referencias.items()
+        )
+        history_writers["NUMERACA.TXT"] = reference_writer
         _lock(db)
         atuais = dict(db.execute(select(ReferenciaIsin.codigo_isin, ReferenciaIsin.cnpj_companhia)).all())
         if atuais != referencias:
@@ -144,9 +215,24 @@ def importar_isin(db: Session, execucao: ExecucaoSincronizacao) -> dict[str, Any
         execucao.finalizada_em = datetime.now(UTC)
         update_run_state(run, status=execucao.status, phase="complete", finished_at=execucao.finalizada_em,
                          quality_summary={"sha256_emissor": digests[0], "sha256_numeracao": digests[1], "rejeitados": rejeitadas})
+        for member_name, complete in (
+            ("EMISSOR.txt", not emissor_incompleto),
+            ("NUMERACA.TXT", not numeracao_incompleta),
+        ):
+            writer = history_writers[member_name]
+            writer.finalize(
+                complete=complete,
+                coverage_message=None if complete else "linhas_rejeitadas",
+            )
+            writer.close()
+        for member_name in ("EMISSOR.txt", "NUMERACA.TXT"):
+            history_writers[f"raw:{member_name}"].close()
+        history_writers.clear()
         db.commit()
         return {"status": execucao.status, "execucao_id": str(execucao.id)}
     except Exception as exc:
+        for writer in history_writers.values():
+            writer.close()
         db.rollback()
         execucao.status = "falha"
         execucao.mensagem_erro = str(exc)

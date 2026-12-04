@@ -20,6 +20,8 @@ from app.models.ingestion import (
     IngestionFile,
     IngestionFileMember,
     IngestionFinanceiroStageRow,
+    IngestionHistoryHead,
+    IngestionHistoryVersion,
     IngestionRow,
     IngestionRun,
 )
@@ -29,6 +31,7 @@ from app.services.ingestion.financeiro import (
     _promote_financeiro_member_from_stage,
     process_financeiro_member_direct_from_disk,
 )
+from app.services.ingestion.history import iter_history_records
 from app.services.ingestion.normalized_artifacts import NormalizedArtifactWriter
 from app.services.ingestion.typed_staging import (
     _STAGE_COLUMNS,
@@ -472,6 +475,16 @@ def test_process_financeiro_member_direct_from_disk_nao_grava_ingestion_rows_val
             encoding="utf-8",
         )
 
+        def assert_history_ready_for_reconcile(*args: object, **kwargs: object) -> int:
+            version = session.scalar(
+                select(IngestionHistoryVersion).where(IngestionHistoryVersion.ingestion_run_id == run.id)
+            )
+            assert version is not None
+            assert version.coverage_status == "complete"
+            return 0
+
+        complete_reconcile_spy = MagicMock(side_effect=assert_history_ready_for_reconcile)
+        monkeypatch.setattr("app.services.ingestion.financeiro.reconcile_promoted_rows", complete_reconcile_spy)
         process_financeiro_member_direct_from_disk(
             session,
             execucao=execucao,
@@ -484,7 +497,7 @@ def test_process_financeiro_member_direct_from_disk_nao_grava_ingestion_rows_val
             member_size_bytes=member_path.stat().st_size,
             encoding="utf-8",
             delimiter=";",
-            reconcile_required=False,
+            reconcile_required=True,
             prefixo="itr",
             tipo_formulario="ITR",
             ano=2026,
@@ -503,10 +516,131 @@ def test_process_financeiro_member_direct_from_disk_nao_grava_ingestion_rows_val
         session.commit()
 
         assert session.query(IngestionRow).count() == 0
+        complete_reconcile_spy.assert_called_once()
         documento = session.scalar(select(DocumentoFinanceiro))
         assert documento is not None
         assert documento.id_documento == 123
         assert documento.companhia_id == company.id
+
+        complete_version = session.scalar(
+            select(IngestionHistoryVersion).where(IngestionHistoryVersion.ingestion_run_id == run.id)
+        )
+        assert complete_version is not None
+        assert complete_version.coverage_status == "complete"
+        assert complete_version.source_sha256 == "member-hash"
+        complete_record = iter_history_records(
+            session,
+            str(complete_version.id),
+            "itr_cia_aberta_2026.csv",
+        )["items"][0]
+        assert complete_record["natural_key"] == {
+            "tipo_formulario": "ITR",
+            "id_documento": 123,
+            "versao": 1,
+            "data_referencia": "2026-03-31",
+        }
+        assert "linha_origem" not in complete_record["values"]
+        assert "arquivo_origem" not in complete_record["values"]
+        complete_head = session.scalar(
+            select(IngestionHistoryHead).where(IngestionHistoryHead.scope_key == complete_version.scope_key)
+        )
+        assert complete_head is not None
+        assert complete_head.latest_version_id == complete_version.id
+
+        partial_execucao = ExecucaoSincronizacao(
+            tipo_fonte="itr",
+            ano=2026,
+            arquivo="itr_cia_aberta_2026.csv",
+            url="https://example.test/itr_cia_aberta_2026.csv",
+            status="em_execucao",
+        )
+        session.add(partial_execucao)
+        session.flush()
+        partial_run = IngestionRun(
+            id=uuid.uuid4(),
+            execucao_sincronizacao_id=partial_execucao.id,
+            tipo_fonte="itr",
+            ano=2026,
+            status="em_execucao",
+            phase="profile",
+            started_at=datetime.now(UTC),
+        )
+        session.add(partial_run)
+        session.flush()
+        partial_file = IngestionFile(
+            id=uuid.uuid4(),
+            ingestion_run_id=partial_run.id,
+            source_url="https://example.test/itr.zip",
+            source_filename="itr_cia_aberta_2026.zip",
+            content_sha256="partial-zip-hash",
+            content_length_bytes=10,
+            is_zip=True,
+            already_seen_success=False,
+        )
+        session.add(partial_file)
+        session.flush()
+        partial_path = tmp_path / "itr_cia_aberta_2026_partial.csv"
+        partial_path.write_text(
+            "\n".join(
+                [
+                    "CNPJ_CIA;CD_CVM;DT_REFER;VERSAO;DENOM_CIA;CATEG_DOC;ID_DOC;DT_RECEB;LINK_DOC",
+                    "00.000.000/0001-91;1023;2026-03-31;1;Banco do Brasil;ITR;124;2026-04-01;http://exemplo",
+                    ";;2026-03-31;1;;;125;2026-04-01;http://exemplo",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        reconcile_spy = MagicMock(return_value=0)
+        monkeypatch.setattr("app.services.ingestion.financeiro.reconcile_promoted_rows", reconcile_spy)
+        partial_counters = {
+            "lidas": 0,
+            "inseridos": 0,
+            "atualizados": 0,
+            "inalterados": 0,
+            "rejeitados": 0,
+        }
+        process_financeiro_member_direct_from_disk(
+            session,
+            execucao=partial_execucao,
+            run=partial_run,
+            ingestion_file=partial_file,
+            file_path=str(partial_path),
+            member_name="itr_cia_aberta_2026.csv",
+            row_kind="itr_documento",
+            member_sha256="member-hash-partial",
+            member_size_bytes=partial_path.stat().st_size,
+            encoding="utf-8",
+            delimiter=";",
+            reconcile_required=True,
+            prefixo="itr",
+            tipo_formulario="ITR",
+            ano=2026,
+            promote_enabled=True,
+            contadores=partial_counters,
+            quality_counters={
+                "reason_counts": Counter(),
+                "resolver_methods": Counter(),
+                "top_quarantine_files": Counter(),
+                "provisional_company_count": 0,
+            },
+            seen_by_row_kind={},
+            header_map={},
+            chunk_size=100,
+        )
+
+        assert partial_counters["rejeitados"] == 1
+        reconcile_spy.assert_not_called()
+        partial_version = session.scalar(
+            select(IngestionHistoryVersion).where(IngestionHistoryVersion.ingestion_run_id == partial_run.id)
+        )
+        assert partial_version is not None
+        assert partial_version.coverage_status == "partial"
+        assert partial_version.source_sha256 == "member-hash-partial"
+        latest_head = session.scalar(
+            select(IngestionHistoryHead).where(IngestionHistoryHead.scope_key == complete_version.scope_key)
+        )
+        assert latest_head is not None
+        assert latest_head.latest_version_id == complete_version.id
     finally:
         session.close()
 

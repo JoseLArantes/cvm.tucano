@@ -30,6 +30,7 @@ from app.services.ingestion.staging import create_run, update_run_state
 from app.services.normalizacao import decimal_para_canonical_string
 
 _NORMALIZER_VERSION = "fii-informe-v2"
+_HISTORY_KEY_FIELDS = ("cnpj", "tipo", "data_referencia", "versao")
 _CNPJ_PATTERN = re.compile(r"^[A-Z0-9]{12}[0-9]{2}$")
 _SECTIONS: dict[str, tuple[type[Any], str]] = {
     "geral": (FiiInformeGeral, "fii_informes_gerais"),
@@ -187,6 +188,21 @@ def _normalizar_linha(secao: str, row: dict[str, str], line: int, arquivo: str) 
         "hash": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
         "arquivo": arquivo,
         "linha": line,
+    }
+
+
+def _fii_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    return {field: row.get(field) for field in _HISTORY_KEY_FIELDS}
+
+
+def _fii_history_values(row: dict[str, Any]) -> dict[str, Any]:
+    source_values = row["data"]
+    return {
+        "cnpj": row["cnpj"],
+        "tipo": row["tipo"],
+        "data_referencia": row["data_referencia"],
+        "versao": row["versao"],
+        "values": json.loads(source_values) if isinstance(source_values, str) else source_values,
     }
 
 
@@ -579,6 +595,7 @@ def _parse_zip(payload: bytes, ano: int) -> tuple[dict[str, tuple[list[str], lis
 def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = False) -> dict[str, Any]:
     db = SessionLocal()
     started = datetime.now(UTC)
+    history_writers: list[Any] = []
     try:
         execution = adotar_ou_criar_execucao_sincronizacao(db, tipo_fonte="fii", ano=ano, task_id=task_id)
         execution.status = "em_execucao"
@@ -608,7 +625,33 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
                    ExecucaoSincronizacao.id != execution.id)
             .order_by(ExecucaoSincronizacao.iniciada_em.desc()).limit(1)
         )
-        if latest_valid is not None and latest_valid.hash_arquivo == archive_hash and not force_reimport:
+        from app.services.ingestion.history import has_complete_member_history
+
+        expected_history_members = tuple(
+            f"inf_mensal_fii_{section}_{ano}.csv" for section in _SECTIONS
+        )
+        history_baseline_complete = has_complete_member_history(
+            db,
+            tipo_fonte="fii",
+            ano=ano,
+            member_names=expected_history_members,
+            row_kind="raw_csv",
+        ) and all(
+            has_complete_member_history(
+                db,
+                tipo_fonte="fii",
+                ano=ano,
+                member_names=(member_name,),
+                row_kind=f"fii_{section}",
+            )
+            for section, member_name in zip(_SECTIONS, expected_history_members, strict=True)
+        )
+        if (
+            latest_valid is not None
+            and latest_valid.hash_arquivo == archive_hash
+            and not force_reimport
+            and history_baseline_complete
+        ):
             execution.status = "sem_alteracao"
             execution.finalizada_em = datetime.now(UTC)
             update_run_state(run, status="sem_alteracao", phase="complete", message="zip_sha256_inalterado", finished_at=execution.finalizada_em)
@@ -617,6 +660,31 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
 
         _ = _NORMALIZER_VERSION
         members, row_counts = _parse_zip(archive_payload, ano)
+        from app.services.ingestion.history import HistoryWriter, record_raw_csv_history
+
+        for section, (_header, rows, member_payload) in members.items():
+            member_name = f"inf_mensal_fii_{section}_{ano}.csv"
+            member_sha256 = hashlib.sha256(member_payload).hexdigest()
+            record_raw_csv_history(
+                db,
+                run=run,
+                member_name=member_name,
+                payload=member_payload,
+                source_sha256=member_sha256,
+                logical_file=f"inf_mensal_fii_{ano}.zip",
+            )
+            writer = HistoryWriter(
+                db,
+                run=run,
+                member_name=member_name,
+                source_sha256=member_sha256,
+                contract_version=_NORMALIZER_VERSION,
+                row_kind=f"fii_{section}",
+                logical_file=f"inf_mensal_fii_{ano}.zip",
+                natural_key_fn=_fii_history_key,
+            )
+            writer.write_rows(_fii_history_values(row) for row in rows)
+            history_writers.append(writer)
         storage_dir = Path(settings.storage_dir) / str(execution.id)
         storage_dir.mkdir(parents=True, exist_ok=True)
         archive_path = storage_dir / f"inf_mensal_fii_{ano}.zip"
@@ -689,11 +757,17 @@ def processar_informe_fii(*, ano: int, task_id: str, force_reimport: bool = Fals
         update_run_state(run, status="sucesso", phase="complete", quality_summary={"source_rows": row_counts, "inserted": execution.total_inseridos,
                           "updated": execution.total_atualizados, "unchanged": execution.total_inalterados},
                          change_summary=changes, finished_at=execution.finalizada_em)
+        for writer in history_writers:
+            writer.finalize(complete=True)
+            writer.close()
+        history_writers.clear()
         db.commit()
         return {"status": execution.status, "execucao_id": str(execution.id), "total_linhas_lidas": execution.total_linhas_lidas,
                 "total_inseridos": execution.total_inseridos, "total_atualizados": execution.total_atualizados,
                 "total_inalterados": execution.total_inalterados, "mudancas": changes}
     except Exception as exc:
+        for writer in history_writers:
+            writer.close()
         db.rollback()
         failed_execution = db.scalar(select(ExecucaoSincronizacao).where(ExecucaoSincronizacao.id_tarefa == task_id).limit(1))
         if failed_execution is not None:

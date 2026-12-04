@@ -4,6 +4,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     Date,
     DateTime,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    event,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -56,6 +58,106 @@ class IngestionRun(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class IngestionHistoryVersion(Base):
+    """Immutable manifest for the comparable contents of one ingested member."""
+
+    __tablename__ = "ingestion_history_versions"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_key",
+            "ingestion_run_id",
+            name="uq_ing_history_versions_scope_run",
+        ),
+        Index(
+            "ix_ing_history_versions_scope_created",
+            "scope_key",
+            "created_at",
+        ),
+        Index("ix_ing_history_versions_run", "ingestion_run_id"),
+        Index("ix_ing_history_versions_parent", "parent_version_id"),
+        Index("ix_ing_history_versions_status", "status"),
+        Index(
+            "ix_ing_history_versions_file_created",
+            "tipo_fonte",
+            "ano",
+            "arquivo_logico",
+            "created_at",
+        ),
+        Index("ix_ing_history_versions_source_sha", "source_sha256"),
+        Index(
+            "ix_ing_history_versions_member_coverage",
+            "tipo_fonte",
+            "ano",
+            "membro",
+            "row_kind",
+            "coverage_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    scope_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    tipo_fonte: Mapped[str] = mapped_column(String(50), nullable=False)
+    ano: Mapped[int | None] = mapped_column(Integer)
+    arquivo_logico: Mapped[str] = mapped_column(String(255), nullable=False)
+    membro: Mapped[str] = mapped_column(String(255), nullable=False)
+    dataset: Mapped[str | None] = mapped_column(String(100))
+    row_kind: Mapped[str | None] = mapped_column(String(80))
+    ingestion_run_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_runs.id"), nullable=False
+    )
+    parent_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_versions.id")
+    )
+    source_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    contract_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    identity_strategy: Mapped[str] = mapped_column(String(40), nullable=False)
+    is_base_snapshot: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    coverage_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    coverage_message: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    manifest_key: Mapped[str] = mapped_column(String(1000), nullable=False)
+    manifest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    manifest_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    row_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    inserted_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    removed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    unchanged_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class IngestionHistoryHead(Base):
+    """Mutable pointer to the latest complete version for one source scope."""
+
+    __tablename__ = "ingestion_history_heads"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    scope_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    tipo_fonte: Mapped[str] = mapped_column(String(50), nullable=False)
+    ano: Mapped[int | None] = mapped_column(Integer)
+    arquivo_logico: Mapped[str] = mapped_column(String(255), nullable=False)
+    membro: Mapped[str] = mapped_column(String(255), nullable=False)
+    row_kind: Mapped[str | None] = mapped_column(String(80))
+    latest_version_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("ingestion_history_versions.id"), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+@event.listens_for(IngestionHistoryVersion, "before_update")
+def _reject_ingestion_history_version_update(_mapper: Any, _connection: Any, _target: Any) -> None:
+    raise ValueError("ingestion_history_versions_are_immutable")
+
+
+@event.listens_for(IngestionHistoryVersion, "before_delete")
+def _reject_ingestion_history_version_delete(_mapper: Any, _connection: Any, _target: Any) -> None:
+    raise ValueError("ingestion_history_versions_are_immutable")
 
 
 class IngestionPhaseExecution(Base):

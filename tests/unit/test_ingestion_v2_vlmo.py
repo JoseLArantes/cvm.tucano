@@ -175,6 +175,17 @@ def test_sincronizar_vlmo_idempotency_and_quarantine(db_session: Session) -> Non
 
     resultado1 = sincronizar_vlmo(db_session, 2025, downloader=lambda _: _build_zip())
     assert resultado1["status"] == "sucesso"
+    from app.services.ingestion.history import has_complete_member_history
+    from app.services.ingestion.vlmo import map_vlmo_members
+
+    _, _, required_members, _ = map_vlmo_members(2025)
+    assert has_complete_member_history(
+        db_session,
+        tipo_fonte="vlmo",
+        ano=2025,
+        member_names=required_members,
+        row_kind="raw_csv",
+    )
 
     documento = db_session.scalar(select(VlmoDocumento))
     consolidado = db_session.scalar(select(VlmoConsolidado))

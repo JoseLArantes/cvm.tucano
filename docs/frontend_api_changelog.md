@@ -2,6 +2,15 @@
 
 Este arquivo registra apenas mudancas com impacto consumivel por clientes da API.
 
+## 2026-12-04 · Histórico consultável de ingestão
+
+- `GET /ingestion/historico/versoes` lista versões capturadas e aceita `file_id`, `run_id`, `sha256`, `cursor` e `limit`. Os manifestos expõem `dataset`, `row_kind`, hash, contrato, linhagem, estado, cobertura e contagens conhecidas.
+- `GET /ingestion/historico/versoes/{version_id}/registros` recupera os valores preservados na versão. `row_kind` no manifesto distingue dados normalizados de `raw_csv` e `raw_text`; `member_name` é opcional e deve corresponder ao manifesto; `key` recebe um objeto JSON com a identidade registrada. A resposta pagina `items` com `next_cursor` e `total` quando conhecido.
+- `GET /ingestion/historico/versoes/{version_id}/alteracoes` aceita `base_version_id`, `member_name`, `cursor`, `limit`, `change_type` (`added`, `removed`, `updated` ou `variants_changed`) e `key`. Cada alteração inclui `natural_key`, `previous`, `current` e `changed_fields`; `variants_changed` representa valores múltiplos em listas. O filtro público `added` mapeia a inclusão interna do serviço.
+- Em `changed_fields`, `previous` ou `current` com `{"$missing": true}` significa que o campo não existia naquela versão; `null` significa que o campo existia com valor nulo. A ordem de listas é preservada e a representação textual decimal mantém sua precisão.
+- Versões ausentes retornam `404`; base ausente, escopo incompatível ou cobertura insuficiente para inferir retiradas retornam `409`; filtros ou cursores inválidos retornam `422`; falha de leitura ou checksum do artefato retorna `503`.
+- A primeira captura histórica por escopo estabelece a base, então versões anteriores à ativação podem não ter valores recuperáveis. A posição da linha CSV não participa da identidade da comparação.
+
 ## 2026-11-30 · Matriz contábil canônica
 
 - A leitura corrente pode usar a projeção persistida, identificada por `X-Analise-Source: db_projection`. O corpo, os filtros e a leitura histórica mantêm o mesmo contrato. A atualização da versão do validador pode gerar um `200` na primeira revalidação após a publicação.

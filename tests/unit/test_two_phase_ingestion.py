@@ -134,7 +134,7 @@ def test_pre_processamento_inalterado_nao_materializa_isin(
         db_session, execucao_id=nova.id,
         downloader=lambda url: estrangeira if "CIA_ESTRANG" in url else aberta,
     )
-    assert resultado["status"] == "skipped"
+    assert resultado["status"] == "aguardando_ingestao"
     assert chamadas == []
 
 def test_two_phase_flow_and_self_healing(monkeypatch: pytest.MonkeyPatch) -> None:
