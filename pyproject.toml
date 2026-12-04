@@ -16,6 +16,8 @@ dependencies = [
   "fastapi>=0.115.0,<1.0.0",
   "httpx>=0.28.0,<1.0.0",
   "mcp>=1.27.0,<2.0.0",
+  # FastAPI's native telemetry currently calls the pre-1.46 OpenTelemetry logs API.
+  "opentelemetry-api>=1.44.0,<1.46.0",
   "openpyxl>=3.1.5,<4.0.0",
   "prometheus-client>=0.21.0,<1.0.0",
   "psycopg[binary]>=3.2.0,<4.0.0",

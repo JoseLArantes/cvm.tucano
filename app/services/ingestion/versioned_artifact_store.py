@@ -49,6 +49,27 @@ class ArtifactStoreUnavailable(OSError):
     """Artifact storage cannot complete the requested operation."""
 
 
+def _s3_error_details(exc: Exception) -> tuple[str | None, int | None]:
+    response = getattr(exc, "response", None)
+    if not isinstance(response, dict):
+        return None, None
+    error = response.get("Error")
+    metadata = response.get("ResponseMetadata")
+    code = error.get("Code") if isinstance(error, dict) else None
+    status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
+    return (str(code) if code is not None else None, status if isinstance(status, int) else None)
+
+
+def _s3_not_found(exc: Exception) -> bool:
+    code, status = _s3_error_details(exc)
+    return status == 404 or code in {"404", "NoSuchKey", "NotFound"}
+
+
+def _s3_version_listing_unsupported(exc: Exception) -> bool:
+    code, status = _s3_error_details(exc)
+    return status == 501 or code in {"NotImplemented", "UnsupportedOperation"}
+
+
 def _iter_chunks(stream: BinaryIO | Iterable[bytes], chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
     if hasattr(stream, "read"):
         source = stream
@@ -389,13 +410,24 @@ class S3VersionedArtifactStore:
             )
             key_marker: str | None = None
             version_id_marker: str | None = None
+            version_listing_unsupported = False
             while True:
                 request: dict[str, Any] = {"Bucket": self.bucket, "Prefix": key}
                 if key_marker is not None:
                     request["KeyMarker"] = key_marker
                 if version_id_marker is not None:
                     request["VersionIdMarker"] = version_id_marker
-                page = self.client.list_object_versions(**request)
+                try:
+                    page = self.client.list_object_versions(**request)
+                except Exception as exc:
+                    if (
+                        key_marker is None
+                        and version_id_marker is None
+                        and _s3_version_listing_unsupported(exc)
+                    ):
+                        version_listing_unsupported = True
+                        break
+                    raise ArtifactStoreUnavailable("history_s3_list_versions_failed") from exc
                 for collection in ("Versions", "DeleteMarkers"):
                     for item in page.get(collection, []):
                         if item.get("Key") != key:
@@ -422,6 +454,12 @@ class S3VersionedArtifactStore:
                     raise ArtifactStoreUnavailable("history_s3_version_marker_repeated") from exc
                 key_marker = next_key_marker
                 version_id_marker = next_version_id_marker
+            if version_listing_unsupported:
+                connection.close()
+                connection = None
+                inventory_path.unlink(missing_ok=True)
+                self._delete_unversioned_object(key)
+                return
             connection.commit()
         except Exception as exc:
             if connection is not None:
@@ -455,3 +493,17 @@ class S3VersionedArtifactStore:
             if connection is not None:
                 connection.close()
             inventory_path.unlink(missing_ok=True)
+
+    def _delete_unversioned_object(self, key: str) -> None:
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=key)
+        except Exception as exc:
+            raise ArtifactStoreUnavailable("history_s3_delete_failed") from exc
+
+        try:
+            self.client.head_object(Bucket=self.bucket, Key=key)
+        except Exception as exc:
+            if _s3_not_found(exc):
+                return
+            raise ArtifactStoreUnavailable("history_s3_delete_verification_failed") from exc
+        raise ArtifactStoreUnavailable("history_s3_delete_verification_failed")

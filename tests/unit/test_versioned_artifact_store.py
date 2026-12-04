@@ -58,6 +58,7 @@ class _MemoryS3Client:
         self.corrupt_upload = corrupt_upload
         self.fail_upload = fail_upload
         self.fail_readback = fail_readback
+        self.delete_count = 0
 
     def put_object(self, **kwargs: Any) -> None:
         self.put_count += 1
@@ -82,6 +83,10 @@ class _MemoryS3Client:
         if self.fail_readback:
             raise RuntimeError("simulated readback failure")
         return {"Body": io.BytesIO(self.objects[(kwargs["Bucket"], kwargs["Key"])])}
+
+    def delete_object(self, **kwargs: Any) -> None:
+        self.delete_count += 1
+        self.objects.pop((kwargs["Bucket"], kwargs["Key"]), None)
 
 
 class _ConditionalMemoryS3Client(_MemoryS3Client):
@@ -228,6 +233,16 @@ class _PaginatedMemoryS3Client(_MemoryS3Client):
         return {"Deleted": kwargs["Delete"]["Objects"]}
 
 
+class _VersionListingUnsupportedClient(_MemoryS3Client):
+    def list_object_versions(self, **kwargs: Any) -> dict[str, Any]:
+        raise _S3ClientError("NotImplemented", 501)
+
+
+class _VersionListingDeniedClient(_VersionListingUnsupportedClient):
+    def list_object_versions(self, **kwargs: Any) -> dict[str, Any]:
+        raise _S3ClientError("AccessDenied", 403)
+
+
 def test_s3_inventory_and_version_deletion_follow_paginated_markers_and_exact_keys() -> None:
     client = _PaginatedMemoryS3Client()
     store = S3VersionedArtifactStore(client, bucket="history", prefix="ingestion-history")
@@ -318,3 +333,26 @@ def test_s3_version_deletion_finishes_inventory_before_deleting() -> None:
         store.delete_object(reference.key)
 
     assert client.deleted == []
+
+
+def test_s3_delete_falls_back_to_delete_object_when_version_listing_is_unsupported() -> None:
+    client = _VersionListingUnsupportedClient()
+    store = S3VersionedArtifactStore(client, bucket="history")
+    reference = store.put_stream(io.BytesIO(b"unversioned object"))
+
+    store.delete_object(reference.key)
+
+    assert client.delete_count == 1
+    assert not store.verify(reference.key, reference.sha256, reference.size_bytes)
+
+
+def test_s3_delete_does_not_fall_back_on_version_listing_permission_errors() -> None:
+    client = _VersionListingDeniedClient()
+    store = S3VersionedArtifactStore(client, bucket="history")
+    reference = store.put_stream(io.BytesIO(b"must remain"))
+
+    with pytest.raises(ArtifactStoreUnavailable, match="history_s3_list_versions_failed"):
+        store.delete_object(reference.key)
+
+    assert client.delete_count == 0
+    assert store.verify(reference.key, reference.sha256, reference.size_bytes)
