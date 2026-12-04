@@ -1,9 +1,9 @@
 # Default values for tucano-cvm.
 
 image:
-  repository: registry.beakcloud.com/tucano-cvm
+  repository: ghcr.io/joselarantes/cvm.tucano 
   pullPolicy: Always
-  tag: "latest"
+  tag: "dev"
 
 imagePullSecrets:
   - name: registry-cred
@@ -105,8 +105,8 @@ postgresTls:
   caPath: "/etc/tucano/postgres-ca/ca.crt"
 
 pgbouncer:
-  enabled: false
-  clientEnabled: false
+  enabled: true
+  clientEnabled: true
   replicaCount: 1
   image:
     repository: ghcr.io/cloudnative-pg/pgbouncer
@@ -131,7 +131,7 @@ env:
   DB_MAX_OVERFLOW: "1"
   DB_POOL_TIMEOUT_SECONDS: "5"
   DB_POOL_RECYCLE_SECONDS: "1800"
-  DB_USE_PGBOUNCER: "false"
+  DB_USE_PGBOUNCER: "true"
   LOG_LEVEL: "INFO"
   AMBIENTE: "desenvolvimento"
   ENABLE_PROMETHEUS_METRICS: "false"
