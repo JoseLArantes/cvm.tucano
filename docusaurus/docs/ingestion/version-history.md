@@ -115,26 +115,26 @@ O resultado é sintético e usa Artifact Store local; não representa latência/
 
 Em 04/12/2026, o ensaio com PostgreSQL 17.12, 100.000 linhas na base, 1% de conteúdo alterado e 1% de linhas removidas registrou pico de memória Python de 2,04 MiB e 1,14 MB de WAL; `ingestion_rows` permaneceu vazio. A primeira página de registros levou 55 ms e a primeira página do diff, 674 ms. O baseline gerou 9,61 MB em 257 objetos; após o delta, as duas versões somavam 10,09 MB em 514 objetos. Como as mudanças sintéticas foram distribuídas por chaves hash, elas tocaram as 256 partições; o delta escreveu uma camada por partição e o manifesto. As fases SQLite/publish levaram 22,33/16,32 s no baseline e 20,03/21,25 s no delta. Foi uma execução local, sem leitores ou escritores concorrentes; os tempos não são uma meta de produção e não estimam S3.
 
-No Helm, o histórico fica inicialmente desabilitado: `INGESTION_HISTORY_ENABLED_SOURCES` é vazio até que o backend durável tenha sido validado. O chart usa S3 compatível e exige bucket dedicado; não reutiliza bucket, endpoint ou credenciais do Radar. Ative primeiro o grupo `cadastro,isin`, depois `dfp,itr` e por fim `fre,fca,ipe,vlmo,cgvn,fii`:
+No Helm, o histórico fica inicialmente desabilitado: `INGESTION_HISTORY_ENABLED_SOURCES` é vazio até que o backend durável tenha sido validado. O chart usa S3 compatível e exige o nome do bucket quando alguma fonte estiver habilitada. Um bucket já usado pelo Radar pode ser compartilhado desde que o prefixo do histórico seja separado; neste cluster usamos `tucano-cvm` com `ingestion-history/`, enquanto o Radar grava sob `radar-cvm/`. É possível apontar `secretEnv` para as chaves R2 já existentes; para novos ambientes, prefira credenciais com permissões limitadas ao prefixo histórico. As fontes podem ser ativadas por grupos ou todas juntas após validar as permissões do backend:
 
 ```yaml
 env:
   INGESTION_HISTORY_STORAGE_BACKEND: s3
-  INGESTION_HISTORY_ENABLED_SOURCES: cadastro,isin
+  INGESTION_HISTORY_ENABLED_SOURCES: cadastro,isin,dfp,itr,fre,fca,ipe,vlmo,cgvn,fii
   INGESTION_HISTORY_STORAGE_PREFIX: ingestion-history/
-  INGESTION_HISTORY_S3_ENDPOINT_URL: https://s3.example.com
-  INGESTION_HISTORY_S3_BUCKET: cvm-ingestion-history
+  INGESTION_HISTORY_S3_ENDPOINT_URL: https://<account-id>.r2.cloudflarestorage.com
+  INGESTION_HISTORY_S3_BUCKET: tucano-cvm
   INGESTION_HISTORY_S3_REGION: auto
 secretEnv:
   INGESTION_HISTORY_S3_ACCESS_KEY_ID:
-    secretName: cvm-history-storage
-    secretKey: access-key-id
+    secretName: cvm-secret
+    secretKey: RADAR_CVM_R2_ACCESS_KEY_ID
   INGESTION_HISTORY_S3_SECRET_ACCESS_KEY:
-    secretName: cvm-history-storage
-    secretKey: secret-access-key
+    secretName: cvm-secret
+    secretKey: RADAR_CVM_R2_SECRET_ACCESS_KEY
 ```
 
-Crie o Secret `cvm-history-storage` antes do deploy e coloque as credenciais somente nele, nunca em `values.yaml` ou ConfigMap. API, todos os workers, scheduler e job de migração recebem a configuração comum. Se usar credenciais do provedor por identidade de workload, mantenha-as isoladas das credenciais do Radar. O chart rejeita a ativação S3 sem bucket dedicado e o modo local sem PVC compartilhado. O container também precisa de espaço temporário local para gerar o SQLite e o JSONL antes do upload.
+O arquivo `deploy/helm/tucano-cvm/values-production-history-r2.yaml` guarda este overlay sem valores secretos. API, workers, scheduler e job de migração recebem a mesma configuração e aliases das credenciais. Nunca coloque valores de credenciais em `values.yaml` ou ConfigMap. Para uma ativação com migrações pendentes, habilite o job de migration durante o upgrade e volte `migration.enabled` para `false` depois do sucesso. O chart rejeita a ativação S3 sem bucket e o modo local sem PVC compartilhado. O container também precisa de espaço temporário local para gerar o SQLite e JSONL antes do upload.
 
 Para ativar o próximo grupo, altere somente a lista de fontes, preservando backend, bucket e Secret. O valor vazio desliga a captura sem apagar as versões já publicadas; APIs continuam permitindo consulta a versões existentes. O código local usa todas as fontes por padrão, e Compose permite limitar a mesma lista para reproduzir o rollout. Habilite os dois valores `cadastro,isin` no primeiro grupo, pois ISIN possui uma execução própria embora pertença ao mesmo grupo operacional.
 

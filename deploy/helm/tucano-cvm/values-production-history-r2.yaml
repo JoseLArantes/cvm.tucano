@@ -1,0 +1,16 @@
+# Production history store overlay. Secret values stay in cvm-secret.
+env:
+  INGESTION_HISTORY_STORAGE_BACKEND: s3
+  INGESTION_HISTORY_ENABLED_SOURCES: cadastro,isin,dfp,itr,fre,fca,ipe,vlmo,cgvn,fii
+  INGESTION_HISTORY_STORAGE_PREFIX: ingestion-history/
+  INGESTION_HISTORY_S3_ENDPOINT_URL: https://54f6d15a41f0acc9c00980b88502baf6.r2.cloudflarestorage.com
+  INGESTION_HISTORY_S3_BUCKET: tucano-cvm
+  INGESTION_HISTORY_S3_REGION: auto
+
+secretEnv:
+  INGESTION_HISTORY_S3_ACCESS_KEY_ID:
+    secretName: cvm-secret
+    secretKey: RADAR_CVM_R2_ACCESS_KEY_ID
+  INGESTION_HISTORY_S3_SECRET_ACCESS_KEY:
+    secretName: cvm-secret
+    secretKey: RADAR_CVM_R2_SECRET_ACCESS_KEY
