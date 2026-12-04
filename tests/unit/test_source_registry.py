@@ -432,6 +432,41 @@ def test_history_identity_adapters_follow_remaining_source_normalizers() -> None
     assert fre._fre_history_values(fre_before) != fre._fre_history_values(fre_after)
     assert "linha_origem" not in fre._fre_history_values(fre_after)
 
+    fre_detail_source = {
+        "CNPJ_Companhia": "12345678000199",
+        "Data_Referencia": "2025-12-31",
+        "Versao": "1",
+        "ID_Documento": "42",
+        "Passivo": "1000,50",
+        "Indice_Endividamento": "1,25",
+        "Tipo_Indice": "Total",
+    }
+    fre_detail_kind, fre_detail_before = fre.normalizar_fre_row(
+        tipo="endividamento",
+        arquivo_origem="fre_cia_aberta_endividamento_2025.csv",
+        ano_origem=2025,
+        linha_origem=20,
+        linha=fre_detail_source,
+    )
+    _, fre_detail_moved = fre.normalizar_fre_row(
+        tipo="endividamento",
+        arquivo_origem="fre_cia_aberta_endividamento_2025.csv",
+        ano_origem=2025,
+        linha_origem=90,
+        linha=fre_detail_source,
+    )
+    _, fre_detail_changed = fre.normalizar_fre_row(
+        tipo="endividamento",
+        arquivo_origem="fre_cia_aberta_endividamento_2025.csv",
+        ano_origem=2025,
+        linha_origem=90,
+        linha={**fre_detail_source, "Passivo": "1250,75"},
+    )
+    assert fre_detail_kind == "fre_endividamento"
+    assert _history_key_adapter("fre", fre_detail_kind) is None
+    assert fre._fre_history_values(fre_detail_before) == fre._fre_history_values(fre_detail_moved)
+    assert fre._fre_history_values(fre_detail_before) != fre._fre_history_values(fre_detail_changed)
+
     fca_kind, fca_before = fca.normalizar_fca_row(
         tipo="original",
         arquivo_origem="fca_cia_aberta_2025.csv",
@@ -450,6 +485,40 @@ def test_history_identity_adapters_follow_remaining_source_normalizers() -> None
     assert fca._fca_document_history_key(fca_before) == fca._fca_document_history_key(fca_after)
     assert fca._fca_history_values(fca_before) != fca._fca_history_values(fca_after)
     assert "linha_origem" not in fca._fca_history_values(fca_after)
+
+    fca_child_source = {
+        "Data_Referencia": "2025-12-31",
+        "Versao": "1",
+        "ID_Documento": "73",
+        "Nome_Empresarial": "Companhia Exemplo",
+        "Nome_Empresarial_Anterior": "Nome Antigo",
+        "Pais_Origem": "Brasil",
+    }
+    fca_child_kind, fca_child_before = fca.normalizar_fca_row(
+        tipo="geral",
+        arquivo_origem="fca_cia_aberta_geral_2025.csv",
+        ano_origem=2025,
+        linha_origem=21,
+        linha=fca_child_source,
+    )
+    _, fca_child_moved = fca.normalizar_fca_row(
+        tipo="geral",
+        arquivo_origem="fca_cia_aberta_geral_2025.csv",
+        ano_origem=2025,
+        linha_origem=91,
+        linha=fca_child_source,
+    )
+    _, fca_child_changed = fca.normalizar_fca_row(
+        tipo="geral",
+        arquivo_origem="fca_cia_aberta_geral_2025.csv",
+        ano_origem=2025,
+        linha_origem=91,
+        linha={**fca_child_source, "Nome_Empresarial_Anterior": "Nome Corrigido"},
+    )
+    assert fca_child_kind == "fca_geral"
+    assert _history_key_adapter("fca", fca_child_kind) is None
+    assert fca._fca_history_values(fca_child_before) == fca._fca_history_values(fca_child_moved)
+    assert fca._fca_history_values(fca_child_before) != fca._fca_history_values(fca_child_changed)
 
     ipe_source = {
         "Data_Referencia": "2025-12-31",
@@ -503,6 +572,39 @@ def test_history_identity_adapters_follow_remaining_source_normalizers() -> None
     assert vlmo._vlmo_history_values(vlmo_before) != vlmo._vlmo_history_values(vlmo_after)
     assert "linha_origem" not in vlmo._vlmo_history_values(vlmo_after)
 
+    vlmo_consolidated_source = {
+        "Data_Referencia": "2025-12-31",
+        "Versao": "1",
+        "CNPJ_Companhia": "12345678000199",
+        "Empresa": "Companhia Exemplo",
+        "Tipo_Movimentacao": "Compra",
+        "Data_Movimentacao": "2025-11-30",
+        "Quantidade": "100",
+        "Preco_Unitario": "12,50",
+    }
+    vlmo_consolidated_kind, vlmo_consolidated_before = vlmo.normalizar_vlmo_row(
+        arquivo_origem="vlmo_cia_aberta_con_2025.csv",
+        ano_origem=2025,
+        linha_origem=22,
+        linha=vlmo_consolidated_source,
+    )
+    _, vlmo_consolidated_moved = vlmo.normalizar_vlmo_row(
+        arquivo_origem="vlmo_cia_aberta_con_2025.csv",
+        ano_origem=2025,
+        linha_origem=92,
+        linha=vlmo_consolidated_source,
+    )
+    _, vlmo_consolidated_changed = vlmo.normalizar_vlmo_row(
+        arquivo_origem="vlmo_cia_aberta_con_2025.csv",
+        ano_origem=2025,
+        linha_origem=92,
+        linha={**vlmo_consolidated_source, "Quantidade": "120"},
+    )
+    assert vlmo_consolidated_kind == "vlmo_consolidado"
+    assert _history_key_adapter("vlmo", vlmo_consolidated_kind) is None
+    assert vlmo._vlmo_history_values(vlmo_consolidated_before) == vlmo._vlmo_history_values(vlmo_consolidated_moved)
+    assert vlmo._vlmo_history_values(vlmo_consolidated_before) != vlmo._vlmo_history_values(vlmo_consolidated_changed)
+
     cgvn_source = {
         "CNPJ_Companhia": "12345678000199",
         "Data_Referencia": "2025-12-31",
@@ -528,6 +630,33 @@ def test_history_identity_adapters_follow_remaining_source_normalizers() -> None
     assert cgvn._cgvn_practice_history_key(cgvn_before) == cgvn._cgvn_practice_history_key(cgvn_after)
     assert cgvn._cgvn_history_values(cgvn_before) != cgvn._cgvn_history_values(cgvn_after)
     assert "linha_origem" not in cgvn._cgvn_history_values(cgvn_after)
+
+    cgvn_document_source = {
+        "CNPJ_Companhia": "12345678000199",
+        "Codigo_CVM": "25224",
+        "Nome_Empresarial": "Companhia Exemplo",
+        "Data_Referencia": "2025-12-31",
+        "Data_Entrega": "2026-03-31",
+        "ID_Documento": "42",
+        "Versao": "1",
+        "Link_Download": "https://cvm.example/cgvn/42",
+    }
+    cgvn_document_kind, cgvn_document_before = cgvn.normalizar_cgvn_row(
+        arquivo_origem="cgvn_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=23,
+        linha=cgvn_document_source,
+    )
+    _, cgvn_document_after = cgvn.normalizar_cgvn_row(
+        arquivo_origem="cgvn_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=93,
+        linha={**cgvn_document_source, "Link_Download": "https://cvm.example/cgvn/42-rev1"},
+    )
+    assert cgvn_document_kind == "cgvn_documento"
+    assert cgvn._cgvn_document_history_key(cgvn_document_before) == cgvn._cgvn_document_history_key(cgvn_document_after)
+    assert cgvn._cgvn_history_values(cgvn_document_before) != cgvn._cgvn_history_values(cgvn_document_after)
+    assert "linha_origem" not in cgvn._cgvn_history_values(cgvn_document_after)
 
 
 def test_unknown_runtime_member_gets_a_safe_explicit_fallback_policy() -> None:
