@@ -401,6 +401,135 @@ def test_history_policy_uses_reviewed_keys_and_declared_occurrence_fallbacks() -
     assert policies[("vlmo", "vlmo_consolidado")].estrategia_identidade == "content_hash_multiset"
 
 
+def test_history_identity_adapters_follow_remaining_source_normalizers() -> None:
+    fre_source = {
+        "CNPJ_CIA": "12345678000199",
+        "CD_CVM": "25224",
+        "DT_REFER": "2025-12-31",
+        "VERSAO": "1",
+        "DENOM_CIA": "Companhia Exemplo",
+        "CATEG_DOC": "FRE",
+        "ID_DOC": "42",
+        "DT_RECEB": "2026-03-31",
+        "LINK_DOC": "https://cvm.example/fre/42",
+    }
+    fre_kind, fre_before = fre.normalizar_fre_row(
+        tipo="documentos",
+        arquivo_origem="fre_cia_aberta_documentos_2025.csv",
+        ano_origem=2025,
+        linha_origem=10,
+        linha=fre_source,
+    )
+    _, fre_after = fre.normalizar_fre_row(
+        tipo="documentos",
+        arquivo_origem="fre_cia_aberta_documentos_2025.csv",
+        ano_origem=2025,
+        linha_origem=80,
+        linha={**fre_source, "LINK_DOC": "https://cvm.example/fre/42-rev1"},
+    )
+    assert fre_kind == "fre_documento"
+    assert fre._fre_document_history_natural_key(fre_before) == fre._fre_document_history_natural_key(fre_after)
+    assert fre._fre_history_values(fre_before) != fre._fre_history_values(fre_after)
+    assert "linha_origem" not in fre._fre_history_values(fre_after)
+
+    fca_kind, fca_before = fca.normalizar_fca_row(
+        tipo="original",
+        arquivo_origem="fca_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=11,
+        linha={**fre_source, "DT_REFER": "2025-12-31", "ID_DOC": "73"},
+    )
+    _, fca_after = fca.normalizar_fca_row(
+        tipo="original",
+        arquivo_origem="fca_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=81,
+        linha={**fre_source, "DT_REFER": "2025-12-31", "ID_DOC": "73", "LINK_DOC": "https://cvm.example/fca/73-rev1"},
+    )
+    assert fca_kind == "fca_documento"
+    assert fca._fca_document_history_key(fca_before) == fca._fca_document_history_key(fca_after)
+    assert fca._fca_history_values(fca_before) != fca._fca_history_values(fca_after)
+    assert "linha_origem" not in fca._fca_history_values(fca_after)
+
+    ipe_source = {
+        "Data_Referencia": "2025-12-31",
+        "Data_Entrega": "2026-03-31",
+        "Versao": "1",
+        "Protocolo_Entrega": "IPE-2026-0001",
+        "Tipo": "Comunicado ao Mercado",
+        "Assunto": "Assunto original",
+    }
+    ipe_kind, ipe_before = ipe.normalizar_ipe_row(
+        arquivo_origem="ipe_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=12,
+        linha=ipe_source,
+    )
+    _, ipe_after = ipe.normalizar_ipe_row(
+        arquivo_origem="ipe_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=82,
+        linha={**ipe_source, "Assunto": "Assunto corrigido"},
+    )
+    assert ipe_kind == "ipe_documento"
+    assert ipe._ipe_history_key(ipe_before) == ipe._ipe_history_key(ipe_after)
+    assert ipe._ipe_history_key({**ipe_after, "protocolo_entrega": None}) is None
+    assert ipe._ipe_history_values(ipe_before) != ipe._ipe_history_values(ipe_after)
+    assert "linha_origem" not in ipe._ipe_history_values(ipe_after)
+
+    vlmo_source = {
+        "Data_Referencia": "2025-12-31",
+        "Data_Entrega": "2026-03-31",
+        "Versao": "1",
+        "Protocolo_Entrega": "VLMO-2026-0001",
+        "Tipo": "Comunicado",
+        "Link_Download": "https://cvm.example/vlmo/1",
+    }
+    vlmo_kind, vlmo_before = vlmo.normalizar_vlmo_row(
+        arquivo_origem="vlmo_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=13,
+        linha=vlmo_source,
+    )
+    _, vlmo_after = vlmo.normalizar_vlmo_row(
+        arquivo_origem="vlmo_cia_aberta_2025.csv",
+        ano_origem=2025,
+        linha_origem=83,
+        linha={**vlmo_source, "Link_Download": "https://cvm.example/vlmo/1-rev1"},
+    )
+    assert vlmo_kind == "vlmo_documento"
+    assert vlmo._vlmo_document_history_key(vlmo_before) == vlmo._vlmo_document_history_key(vlmo_after)
+    assert vlmo._vlmo_document_history_key({**vlmo_after, "protocolo_entrega": None}) is None
+    assert vlmo._vlmo_history_values(vlmo_before) != vlmo._vlmo_history_values(vlmo_after)
+    assert "linha_origem" not in vlmo._vlmo_history_values(vlmo_after)
+
+    cgvn_source = {
+        "CNPJ_Companhia": "12345678000199",
+        "Data_Referencia": "2025-12-31",
+        "ID_Documento": "42",
+        "Versao": "1",
+        "ID_Item": "PRINCIPIO-01",
+        "Pratica_Adotada": "Sim",
+        "Explicacao": "Justificativa original",
+    }
+    cgvn_kind, cgvn_before = cgvn.normalizar_cgvn_row(
+        arquivo_origem="cgvn_cia_aberta_praticas_2025.csv",
+        ano_origem=2025,
+        linha_origem=14,
+        linha=cgvn_source,
+    )
+    _, cgvn_after = cgvn.normalizar_cgvn_row(
+        arquivo_origem="cgvn_cia_aberta_praticas_2025.csv",
+        ano_origem=2025,
+        linha_origem=84,
+        linha={**cgvn_source, "Explicacao": "Justificativa atualizada"},
+    )
+    assert cgvn_kind == "cgvn_pratica"
+    assert cgvn._cgvn_practice_history_key(cgvn_before) == cgvn._cgvn_practice_history_key(cgvn_after)
+    assert cgvn._cgvn_history_values(cgvn_before) != cgvn._cgvn_history_values(cgvn_after)
+    assert "linha_origem" not in cgvn._cgvn_history_values(cgvn_after)
+
+
 def test_unknown_runtime_member_gets_a_safe_explicit_fallback_policy() -> None:
     policy = politica_historico_para_captura(
         fonte="fca",

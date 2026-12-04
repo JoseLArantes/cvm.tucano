@@ -25,6 +25,23 @@ O fallback de conteúdo compara ocorrências de valores canônicos e preserva du
 
 Alguns adapters declaram `natural_key_or_content_hash_multiset`: no IPE, a identidade é `protocolo_entrega + tipo + versao`; no VLMO documental, é `protocolo_entrega + versao`. O protocolo é usado somente quando está presente. Sem ele, a linha recebe identidade por conteúdo e ocorrências, em um namespace separado da chave natural. Assunto, link, posição da linha e `row_fingerprint` não compõem essas identidades.
 
+As decisões de identidade específicas das famílias ainda sem chave estável estão resumidas abaixo. Os adapters executam a normalização normal do pipeline antes de persistir os valores; a tabela descreve a comparação histórica, que pode diferir das chaves usadas para reconcile e promoção.
+
+| Fonte e representação | Identidade histórica | Como interpretar uma mudança |
+|---|---|---|
+| FRE: cabeçalho de documento | `id_documento + versao` | Link, categoria e outros campos editáveis do mesmo documento são atualizações. |
+| FRE: quadros normalizados sem identificador estável | Hash semântico + ocorrências | Uma edição sem chave comprovada aparece como retirada e inclusão. Reordenação e deslocamento de linha não mudam o resultado; duplicatas preservam multiplicidade. |
+| FCA: cabeçalho de documento | `id_documento + versao` | Alterações de metadados do mesmo documento são atualizações. |
+| FCA: datasets filhos | Hash semântico + ocorrências | Não pareia linhas pela ordem nem pelas chaves relacionais usadas na promoção. Edição aparece como retirada e inclusão. |
+| IPE: documento | `protocolo_entrega + tipo + versao`; sem protocolo, hash semântico + ocorrências | Assunto e link são valores, não identidade, quando há protocolo. Sem protocolo não se presume que duas linhas parecidas sejam o mesmo documento. |
+| VLMO: documento | `protocolo_entrega + versao`; sem protocolo, hash semântico + ocorrências | O protocolo da entrega ancora atualizações documentais. |
+| VLMO: consolidado | Hash semântico + ocorrências | `linha_origem` é proveniência e não identidade; valores editados aparecem como retirada e inclusão. |
+| CGVN: documento | `id_documento + versao` | Correções de campos do documento permanecem comparáveis sob a identidade documental. |
+| CGVN: prática | `cnpj_companhia + data_referencia + id_documento + versao + id_item` | O ID oficial do item é usado como identidade; `linha_origem` continua apenas como proveniência, mesmo que participe de chaves operacionais de promoção. |
+| Membro tabular sem mapeamento | Células decodificadas, hash semântico + ocorrências | O histórico registra conteúdo genérico sem inventar uma identidade de domínio. |
+
+FRE, FCA e VLMO consolidado dependem de comparação por ocorrências para representações sem chave segura. Isso evita pareamento especulativo: quando um valor muda, a API apresenta a ocorrência anterior como retirada e a nova como inclusão. A política e a cobertura de cada dataset continuam auditáveis em `source_registry`.
+
 As duas entregas globais do CADASTRO (`cad_cia_aberta.csv` e `cad_cia_estrang.csv`) fazem parte do catálogo sem ano. `EMISSOR.txt` e `NUMERACA.TXT` do ISIN são entradas auxiliares do catálogo histórico, com versões brutas e projeções normalizadas; elas não são fontes CVM agendáveis.
 
 Campos ausentes são diferentes de campos presentes com `null`. Em `changed_fields`, a ausência aparece como `{"$missing": true}` no lado que não tinha o campo. Valores decimais preservam sua representação textual e a ordem de listas é significativa; valores de coleções `set` são ordenados para produzir uma representação determinística.

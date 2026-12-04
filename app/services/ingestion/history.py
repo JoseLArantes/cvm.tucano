@@ -1572,6 +1572,14 @@ def _group_by_identity(rows: Iterator[dict[str, Any]]) -> Iterator[tuple[str, li
         yield current_identity, group
 
 
+def _uses_content_occurrence_identity(rows: list[dict[str, Any]], strategy: str) -> bool:
+    if strategy == "content_hash_multiset":
+        return True
+    if strategy != "natural_key_or_content_hash_multiset" or not rows:
+        return False
+    return all(row["natural_key"] == {"content_hash": row["content_hash"]} for row in rows)
+
+
 def iter_history_changes(
     db: Session,
     version_id: str,
@@ -1686,9 +1694,34 @@ def iter_history_changes(
                 })
                 continue
             else:
+                occurrence_identity = _uses_content_occurrence_identity(
+                    rows_before, version.identity_strategy
+                ) and _uses_content_occurrence_identity(rows_after, version.identity_strategy)
                 before_content = [item["content_hash"] for item in rows_before]
                 after_content = [item["content_hash"] for item in rows_after]
                 if before_content == after_content:
+                    continue
+                if occurrence_identity:
+                    if len(rows_before) > len(rows_after):
+                        removed_rows = rows_before[len(rows_after):]
+                        emit({
+                            "change_type": "removed",
+                            "identity_hash": identity,
+                            "natural_key": removed_rows[0]["natural_key"],
+                            "before": [item["values"] for item in removed_rows],
+                            "after": None,
+                            "fields": {},
+                        })
+                    else:
+                        inserted_rows = rows_after[len(rows_before):]
+                        emit({
+                            "change_type": "inserted",
+                            "identity_hash": identity,
+                            "natural_key": inserted_rows[0]["natural_key"],
+                            "before": None,
+                            "after": [item["values"] for item in inserted_rows],
+                            "fields": {},
+                        })
                     continue
                 change = "variants_changed"
                 emit({

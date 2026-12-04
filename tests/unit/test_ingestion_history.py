@@ -20,7 +20,7 @@ from app.models.ingestion import (
     IngestionHistoryVersion,
     IngestionRun,
 )
-from app.services.ingestion import history
+from app.services.ingestion import history, ipe
 from app.services.ingestion.versioned_artifact_store import (
     ArtifactStoreUnavailable,
     LocalVersionedArtifactStore,
@@ -407,6 +407,155 @@ def test_raw_csv_history_ignores_line_reordering(
         base_version_id=str(before.id),
     )
     assert changes["items"] == []
+
+
+def test_unknown_member_multiset_diff_preserves_duplicate_removal_and_content_changes(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    member = "fca_cia_aberta_future_member_2025.csv"
+    versions: list[IngestionHistoryVersion] = []
+
+    for rows, source_hash in (
+        ([{"cell": "A"}, {"cell": "A"}, {"cell": "B"}], "1" * 64),
+        ([{"cell": "B"}, {"cell": "A"}], "2" * 64),
+        ([{"cell": "C"}, {"cell": "B"}], "3" * 64),
+    ):
+        run = IngestionRun(tipo_fonte="fca", ano=2025, status="sucesso", phase="complete")
+        db_session.add(run)
+        db_session.flush()
+        with history.HistoryWriter(
+            db_session,
+            run=run,
+            member_name=member,
+            row_kind="unmapped_member_rows",
+            dataset=None,
+            source_sha256=source_hash,
+            contract_version="normalized-record-v1",
+            logical_file="fca_cia_aberta_2025.zip",
+        ) as writer:
+            writer.write_rows(rows)
+            versions.append(_finalize(writer))
+        db_session.commit()
+
+    baseline, reduced, changed = versions
+    removed = history.iter_history_changes(
+        db_session,
+        str(reduced.id),
+        member,
+        base_version_id=str(baseline.id),
+    )["items"]
+    assert len(removed) == 1
+    assert removed[0]["change_type"] == "removed"
+    assert removed[0]["before"] == [{"cell": "A"}]
+
+    changed_content = history.iter_history_changes(
+        db_session,
+        str(changed.id),
+        member,
+        base_version_id=str(reduced.id),
+    )["items"]
+    assert {item["change_type"] for item in changed_content} == {"inserted", "removed"}
+
+
+def test_natural_identity_reports_ambiguous_value_variants_as_sets(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    versions: list[IngestionHistoryVersion] = []
+
+    for rows, source_hash in (
+        ([{"protocolo_entrega": "IPE-42", "tipo": "COMUNICADO", "versao": 1, "assunto": "before"}], "4" * 64),
+        ([
+            {"protocolo_entrega": "IPE-42", "tipo": "COMUNICADO", "versao": 1, "assunto": "after-a"},
+            {"protocolo_entrega": "IPE-42", "tipo": "COMUNICADO", "versao": 1, "assunto": "after-b"},
+        ], "5" * 64),
+    ):
+        run = IngestionRun(tipo_fonte="ipe", ano=2025, status="sucesso", phase="complete")
+        db_session.add(run)
+        db_session.flush()
+        with history.HistoryWriter(
+            db_session,
+            run=run,
+            member_name="ipe_cia_aberta_2025.csv",
+            row_kind="ipe_documento",
+            dataset="original",
+            source_sha256=source_hash,
+            contract_version="ipe-normalized-v2",
+            logical_file="ipe_cia_aberta_2025.csv",
+            natural_key_fn=ipe._ipe_history_key,
+        ) as writer:
+            writer.write_rows(rows)
+            versions.append(_finalize(writer))
+        db_session.commit()
+
+    previous, current = versions
+    changes = history.iter_history_changes(
+        db_session,
+        str(current.id),
+        current.membro,
+        base_version_id=str(previous.id),
+    )["items"]
+    assert len(changes) == 1
+    assert changes[0]["change_type"] == "variants_changed"
+    assert changes[0]["before"] == [
+        {"protocolo_entrega": "IPE-42", "tipo": "COMUNICADO", "versao": 1, "assunto": "before"}
+    ]
+    assert {item["assunto"] for item in changes[0]["after"]} == {"after-a", "after-b"}
+
+
+def test_hybrid_identity_reports_missing_protocol_duplicate_as_one_removal(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    versions: list[IngestionHistoryVersion] = []
+
+    for rows, source_hash in (
+        ([
+            {"protocolo_entrega": None, "tipo": "COMUNICADO", "versao": 1, "assunto": "same"},
+            {"protocolo_entrega": None, "tipo": "COMUNICADO", "versao": 1, "assunto": "same"},
+        ], "6" * 64),
+        ([{"protocolo_entrega": None, "tipo": "COMUNICADO", "versao": 1, "assunto": "same"}], "7" * 64),
+    ):
+        run = IngestionRun(tipo_fonte="ipe", ano=2025, status="sucesso", phase="complete")
+        db_session.add(run)
+        db_session.flush()
+        with history.HistoryWriter(
+            db_session,
+            run=run,
+            member_name="ipe_cia_aberta_2025.csv",
+            row_kind="ipe_documento",
+            dataset="original",
+            source_sha256=source_hash,
+            contract_version="ipe-normalized-v2",
+            logical_file="ipe_cia_aberta_2025.csv",
+            natural_key_fn=ipe._ipe_history_key,
+        ) as writer:
+            writer.write_rows(rows)
+            versions.append(_finalize(writer))
+        db_session.commit()
+
+    previous, current = versions
+    changes = history.iter_history_changes(
+        db_session,
+        str(current.id),
+        current.membro,
+        base_version_id=str(previous.id),
+    )["items"]
+    assert len(changes) == 1
+    assert changes[0]["change_type"] == "removed"
+    assert changes[0]["before"] == [
+        {"protocolo_entrega": None, "tipo": "COMUNICADO", "versao": 1, "assunto": "same"}
+    ]
 
 
 def test_history_diff_distinguishes_missing_null_and_decimal_precision() -> None:
