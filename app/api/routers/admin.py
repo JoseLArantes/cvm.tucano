@@ -3617,7 +3617,10 @@ def detalhar_versao_historica_ingestion(
         "informe `row_kind` quando esse membro tiver mais de uma projecao historica. Para uma versao de membro, "
         "`member_name` e opcional e, quando informado, deve corresponder ao manifesto. "
         "`key` deve ser um objeto JSON com a chave natural do dataset. "
-        "Cada item tem `natural_key`, `values` e `occurrences`; campos de proveniencia podem estar ausentes. "
+        "Cada item tem `natural_key`, `values` e `occurrences`. Em projecoes normalizadas, `values` exclui "
+        "metadados de origem e internos como `arquivo_origem`, `ano_origem`, `linha_origem`, `companhia_id`, "
+        "`hash_origem`, `normalized_hash`, `natural_key` e `row_kind`; esses campos nao participam da comparacao. "
+        "Em `raw_csv` e `raw_text`, os valores recebidos sao preservados. "
         "Para continuar a paginacao, reutilize o cursor com a mesma versao, membro e filtros. "
         "A resposta devolve `coverage`, `items`, `next_cursor` e `total` quando conhecido."
     ),

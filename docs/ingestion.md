@@ -1057,7 +1057,27 @@ Definida no modulo `config` (variaveis de ambiente com prefixo `INGESTION_`):
 | `CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB` | `1500000` | Limite de memoria do worker (KB) antes de restart |
 | `WORKER_REPLICAS` | `4` | Numero de replicas do Celery worker no docker-compose |
 
-O armazenamento local do historico exige que API e workers compartilhem o mesmo volume persistente; no Docker Compose do repositorio, o workspace montado em `/app` atende esse requisito. Em implantacoes com varios pods, use o backend S3 compativel ou outro Artifact Store compartilhado. O Helm inicia com `INGESTION_HISTORY_ENABLED_SOURCES` vazio e exige bucket dedicado para S3; credenciais devem vir de Kubernetes Secrets, nunca do ConfigMap. Ative fontes por grupos somente depois de validar leitura e escrita do Artifact Store, migrar o banco com `alembic upgrade head` e confirmar a primeira captura completa por escopo. Cada upload S3 e lido de volta e seu SHA-256 e tamanho sao verificados antes da transacao que publica a referencia; falha nessa verificacao impede a publicacao, mas pode deixar um objeto sem referencia para uma futura limpeza controlada. Desativar a captura nao remove versoes publicadas nem impede sua consulta. O historico nao faz backfill de runs anteriores a ativacao.
+O armazenamento local do historico exige que API e workers compartilhem o mesmo volume persistente; no Docker Compose do repositorio, o workspace montado em `/app` atende esse requisito. Em implantacoes com varios pods, use o backend S3 compativel ou outro Artifact Store compartilhado. O Helm inicia com `INGESTION_HISTORY_ENABLED_SOURCES` vazio e exige bucket dedicado para S3; credenciais devem vir de Kubernetes Secrets, nunca do ConfigMap. Ative fontes por grupos somente depois de validar leitura e escrita do Artifact Store, migrar o banco com `alembic upgrade head` e confirmar a primeira captura completa por escopo. O S3 usa escrita condicional quando suportada pelo cliente e endpoint; em clientes antigos ou endpoints compativeis que nao suportam essa operacao, verifica se a chave SHA-256 ja existe e reutiliza o objeto somente se tamanho e checksum conferirem. Cada novo upload e lido de volta e verificado antes da transacao que publica a referencia; falha nessa verificacao impede a publicacao, mas pode deixar um objeto sem referencia para uma futura limpeza controlada. Desativar a captura nao remove versoes publicadas nem impede sua consulta. O historico nao faz backfill de runs anteriores a ativacao.
+
+### Coleta controlada de objetos órfãos
+
+Uploads interrompidos antes do commit podem deixar objetos sem referência. A coleta é manual, não é agendada, e percorre todos os manifests de versões de membros e pacotes antes de considerar qualquer remoção. Se algum manifest referenciado estiver ausente, corrompido ou incompatível, a coleta aborta sem apagar objetos. A janela padrão é de 14 dias e o mínimo aceito é de um dia.
+
+No Compose, primeiro gere um relatório sem exclusão:
+
+```bash
+docker compose run --rm cvm_api python -m app.services.ingestion.history_artifact_gc
+```
+
+Depois de revisar `eligible_objects` e `eligible_bytes`, a exclusão exige `--apply` e conexão PostgreSQL:
+
+```bash
+docker compose run --rm cvm_api python -m app.services.ingestion.history_artifact_gc --grace-days 14 --apply
+```
+
+Em produção, execute o comando dentro do ambiente que tenha acesso ao mesmo banco e ao bucket dedicado. Antes da primeira execução com `--apply`, confirme que todas as réplicas API e worker já usam a versão com lock compartilhado de publicação. A coleta usa um lock advisory transacional exclusivo durante a varredura e a exclusão; os publicadores atuais usam o mesmo lock em modo compartilhado. Isso pausa temporariamente apenas a publicação de histórico, sem remover referências de versões antigas. Para S3, a credencial precisa de `ListBucket` e `ListBucketVersions` restritas ao prefixo configurado, além de `DeleteObject` e `DeleteObjectVersion` nesse prefixo e das permissões de leitura e gravação já usadas. A exclusão remove todas as versões S3 da chave órfã exata, sem afetar chaves que apenas compartilham o prefixo. `eligible_bytes` soma o tamanho das versões atuais listadas, não mede cópias não correntes do bucket. Faça o dry-run novamente imediatamente antes da aplicação; um relatório dry-run não reserva os objetos candidatos.
+
+A exclusão S3 não é transacional. Se houver falha durante a remoção, alguns órfãos elegíveis podem já ter sido apagados; os restantes podem ser processados depois de um novo dry-run. Chaves ocultas por um delete marker atual não são listadas por `ListObjectsV2` e não entram nessa coleta. O backend usa escrita condicional por chave SHA-256 quando suportada; em fallback sem essa condição, uploads simultâneos ainda podem criar cópias físicas iguais.
 
 Anos iniciais por fonte (environment vars):
 

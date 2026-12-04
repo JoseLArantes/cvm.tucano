@@ -1,14 +1,15 @@
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
-from app.models.ingestion import IngestionRun
+from app.models.ingestion import IngestionHistoryVersion, IngestionRun
 from app.services.financeiro_mapas import arquivos_demonstracao
-from app.services.ingestion import cadastro, cgvn, fca, fii, financeiro, fre, ipe, isin, vlmo
+from app.services.ingestion import cadastro, cgvn, fca, fii, financeiro, fre, history, ipe, isin, vlmo
 from app.services.ingestion.history import HistoryWriter
 from app.services.ingestion.source_registry import (
     dataset_por_member_name,
@@ -20,6 +21,7 @@ from app.services.ingestion.source_registry import (
     obter_fonte,
     politica_historico_para_captura,
 )
+from app.services.ingestion.versioned_artifact_store import LocalVersionedArtifactStore
 
 
 def _history_key_adapter(
@@ -522,3 +524,148 @@ def test_history_fixture_matrix_exercises_every_catalog_dataset_policy(
         "natural_key_or_content_hash_multiset",
     }
     assert observed_coverage == {"all_source_rows_valid", "all_source_rows_decoded"}
+
+
+def test_history_comparison_fixture_matrix_covers_changes_for_every_catalog_dataset(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    registrations = listar_politicas_historico()
+    monkeypatch.setattr(
+        get_settings(),
+        "ingestion_history_enabled_sources",
+        "cadastro,isin,dfp,itr,fre,fca,ipe,vlmo,cgvn,fii",
+    )
+    monkeypatch.setattr(history, "_artifact_store", lambda: LocalVersionedArtifactStore(tmp_path / "history"))
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+
+    for index, registration in enumerate(registrations):
+        policy = registration.politica
+        natural_key_fn = _history_key_adapter(registration.fonte, registration.row_kind)
+        year = 2025 if "{ano}" in registration.member_name_template else None
+        member_name = (
+            registration.member_name_template.format(ano=year)
+            if year is not None
+            else registration.member_name_template
+        )
+        baseline = _history_catalog_fixture(registration.fonte, registration.dataset, policy.campos_chave)
+        changed = {**baseline, "dataset_fixture": f"{registration.dataset}-changed"}
+        previous_rows = [baseline]
+        current_rows = [changed]
+        if policy.estrategia_identidade == "natural_key_or_content_hash_multiset":
+            assert natural_key_fn is not None
+            previous_rows.append({**baseline, "protocolo_entrega": None, "dataset_fixture": "fallback-before"})
+            current_rows.append({**changed, "protocolo_entrega": None, "dataset_fixture": "fallback-after"})
+            current_rows.reverse()
+
+        versions = []
+        for version_index, rows in enumerate((previous_rows, current_rows)):
+            run = IngestionRun(
+                tipo_fonte=registration.fonte,
+                ano=year,
+                status="running",
+                phase="capture",
+                started_at=start + timedelta(seconds=index * 2 + version_index),
+            )
+            db_session.add(run)
+            db_session.flush()
+            with HistoryWriter(
+                db_session,
+                run=run,
+                member_name=member_name,
+                row_kind=registration.row_kind,
+                dataset=registration.dataset,
+                source_sha256=("a" if version_index == 0 else "b") * 64,
+                contract_version=policy.versao_contrato,
+                logical_file=member_name,
+                natural_key_fn=natural_key_fn,
+            ) as writer:
+                writer.write_rows(rows)
+                version = writer.finalize()
+                assert version is not None
+                versions.append(version)
+
+        changes = history.iter_history_changes(
+            db_session,
+            str(versions[1].id),
+            member_name,
+            base_version_id=str(versions[0].id),
+        )["items"]
+        change_types = {change["change_type"] for change in changes}
+        if policy.estrategia_identidade == "natural_key":
+            assert change_types == {"updated"}, f"{registration.fonte}/{registration.dataset}"
+        elif policy.estrategia_identidade == "content_hash_multiset":
+            assert change_types == {"removed", "inserted"}, f"{registration.fonte}/{registration.dataset}"
+        else:
+            assert change_types == {"updated", "removed", "inserted"}, (
+                f"{registration.fonte}/{registration.dataset}"
+            )
+
+
+def test_normalized_history_projects_provenance_out_of_values_and_diffs(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(get_settings(), "ingestion_history_enabled_sources", "fca")
+    monkeypatch.setattr(history, "_artifact_store", lambda: LocalVersionedArtifactStore(tmp_path / "history"))
+
+    def natural_key(row: dict[str, Any]) -> dict[str, Any]:
+        return {"id": row["id"]}
+
+    captured_versions: list[IngestionHistoryVersion] = []
+
+    for index, source_line in enumerate((10, 40)):
+        run = IngestionRun(
+            tipo_fonte="fca",
+            ano=2025,
+            status="running",
+            phase="capture",
+            started_at=datetime(2025, 1, 1, tzinfo=UTC) + timedelta(seconds=index),
+        )
+        db_session.add(run)
+        db_session.flush()
+        row = {
+            "id": "stable-record",
+            "value": "same CVM value",
+            "arquivo_origem": f"capture-{index}.csv",
+            "ano_origem": 2025 + index,
+            "linha_origem": source_line,
+            "companhia_id": f"internal-company-{index}",
+            "hash_origem": f"source-hash-{index}",
+            "normalized_hash": f"normalized-hash-{index}",
+            "natural_key": f"serialized-key-{index}",
+            "row_kind": "unmapped_member_rows",
+        }
+        with HistoryWriter(
+            db_session,
+            run=run,
+            member_name="fca_future_member_2025.csv",
+            row_kind="unmapped_member_rows",
+            dataset="fca_future_member",
+            source_sha256=("a" if index == 0 else "b") * 64,
+            contract_version="normalized-record-v1",
+            logical_file="fca_2025.zip",
+            natural_key_fn=natural_key,
+        ) as writer:
+            writer.write_rows([row])
+            version = writer.finalize()
+            assert version is not None
+            captured_versions.append(version)
+
+    changes = history.iter_history_changes(
+        db_session,
+        str(captured_versions[1].id),
+        "fca_future_member_2025.csv",
+        base_version_id=str(captured_versions[0].id),
+    )
+    records = history.iter_history_records(
+        db_session,
+        str(captured_versions[1].id),
+        "fca_future_member_2025.csv",
+        limit=1,
+    )
+
+    assert changes["items"] == []
+    assert records["items"][0]["values"] == {"id": "stable-record", "value": "same CVM value"}

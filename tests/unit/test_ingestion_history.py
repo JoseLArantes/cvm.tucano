@@ -155,16 +155,27 @@ def test_history_reads_reject_missing_or_corrupted_artifacts(
         history.iter_history_records(db_session, str(version.id), version.membro)
 
 
-@pytest.mark.parametrize("failure", ["upload", "readback"])
+@pytest.mark.parametrize("failure", ["upload", "readback", "timeout"])
 def test_artifact_publication_failure_does_not_publish_history_rows_or_head(
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
     class FailingS3Client:
+        def head_object(self, **_kwargs: Any) -> dict[str, Any]:
+            class MissingObject(RuntimeError):
+                response = {
+                    "Error": {"Code": "NoSuchKey"},
+                    "ResponseMetadata": {"HTTPStatusCode": 404},
+                }
+
+            raise MissingObject("simulated missing key")
+
         def put_object(self, **_kwargs: Any) -> None:
             if failure == "upload":
                 raise RuntimeError("simulated upload failure")
+            if failure == "timeout":
+                raise TimeoutError("simulated storage timeout")
 
         def get_object(self, **_kwargs: Any) -> dict[str, Any]:
             raise RuntimeError("simulated readback failure")
@@ -178,6 +189,27 @@ def test_artifact_publication_failure_does_not_publish_history_rows_or_head(
 
     assert db_session.query(IngestionHistoryVersion).count() == 0
     assert db_session.query(IngestionHistoryHead).count() == 0
+
+
+def test_database_rollback_after_artifact_upload_leaves_only_unreferenced_objects(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store = LocalVersionedArtifactStore(tmp_path / "history")
+    monkeypatch.setattr(history, "_artifact_store", lambda: store)
+    with _writer(db_session, _run(db_session), key=_key_by_id) as writer:
+        writer.write_rows([{"id": "one", "value": "uploaded before commit"}])
+        version = _finalize(writer)
+        prepared_keys = {item.key for item in store.iter_objects()}
+
+    assert version.manifest_key in prepared_keys
+    assert prepared_keys
+    db_session.rollback()
+
+    assert db_session.query(IngestionHistoryVersion).count() == 0
+    assert db_session.query(IngestionHistoryHead).count() == 0
+    assert {item.key for item in store.iter_objects()} == prepared_keys
 
 
 def test_history_change_pages_are_bounded_and_continue_after_cursor(

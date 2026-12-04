@@ -704,8 +704,11 @@ def test_ingestion_history_openapi_and_error_mapping(
     openapi = client.get("/openapi.json").json()
     paths = openapi["paths"]
     versions_route = paths["/ingestion/historico/versoes"]["get"]
+    records_route = paths["/ingestion/historico/versoes/{version_id}/registros"]["get"]
     changes_route = paths["/ingestion/historico/versoes/{version_id}/alteracoes"]["get"]
     assert versions_route["operationId"] == "listarVersoesHistoricasIngestionAdmin"
+    assert "linha_origem" in records_route["description"]
+    assert "nao participam da comparacao" in records_route["description"]
     assert "/ingestion/historico/pacotes" in paths
     assert "/ingestion/historico/pacotes/{package_version_id}" in paths
     assert "items" in openapi["components"]["schemas"]["IngestionHistoryResourcePage"]["properties"]

@@ -32,6 +32,7 @@ from app.models.ingestion import (
     IngestionRun,
     SourceArtifactSnapshot,
 )
+from app.services.ingestion.history_artifact_gc import lock_history_artifact_publication
 from app.services.ingestion.versioned_artifact_store import (
     ArtifactReference,
     ArtifactStoreUnavailable,
@@ -46,6 +47,18 @@ _HISTORY_MANIFEST_FORMAT = "tucano-ingestion-history"
 _HISTORY_MANIFEST_VERSION = 2
 _PARTITION_PREFIX_LENGTH = 2
 _PARTITION_DELTA_COMPACTION_COUNT = 8
+_NORMALIZED_PROVENANCE_FIELDS = frozenset(
+    {
+        "arquivo_origem",
+        "ano_origem",
+        "linha_origem",
+        "companhia_id",
+        "hash_origem",
+        "normalized_hash",
+        "natural_key",
+        "row_kind",
+    }
+)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -78,6 +91,12 @@ def _canonical_json(value: Any) -> str:
         return item
 
     return json.dumps(normalize(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _history_value_projection(row: dict[str, Any], projection: str) -> dict[str, Any]:
+    if projection != "normalized_values":
+        return row
+    return {key: value for key, value in row.items() if key not in _NORMALIZED_PROVENANCE_FIELDS}
 
 
 def _sha256(value: bytes) -> str:
@@ -454,6 +473,7 @@ def record_history_package(
     """Publish the immutable package inventory and advance separate observed/current references."""
     if not _history_enabled_for_source(run.tipo_fonte):
         return None
+    lock_history_artifact_publication(db)
     scope_key = _package_scope_key(run.tipo_fonte, run.ano, logical_file)
     if db.get_bind().dialect.name == "postgresql":
         lock_id = int(scope_key[:15], 16)
@@ -848,7 +868,8 @@ class HistoryWriter:
         written = 0
         batch: list[tuple[str, str, int, str, str]] = []
         for row in rows:
-            values_json = _canonical_json(row)
+            projected_values = _history_value_projection(row, self.politica_historico.projecao_valores)
+            values_json = _canonical_json(projected_values)
             content_hash = _sha256(values_json.encode("utf-8"))
             row_key_fn = natural_key_fn or self.natural_key_fn
             row_identity_strategy = self.politica_historico.estrategia_identidade
@@ -896,6 +917,7 @@ class HistoryWriter:
     ) -> IngestionHistoryVersion | None:
         if self._disabled:
             return None
+        lock_history_artifact_publication(self.db)
         if self.db.get_bind().dialect.name == "postgresql":
             lock_id = int(self.scope_key[:15], 16)
             self.db.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})

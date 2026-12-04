@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 
 NormalizedArtifactFormat = Literal["typed_csv", "parquet"]
+_ARTIFACT_HASH_CHUNK_BYTES = 1024 * 1024
 
 
 def _serialize_cell(value: Any) -> str:
@@ -40,6 +41,14 @@ def _import_pyarrow() -> tuple[Any, Any]:
             "Normalized artifact format 'parquet' requires optional dependency 'pyarrow'."
         ) from exc
     return pa, pq
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as artifact:
+        while chunk := artifact.read(_ARTIFACT_HASH_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 class _ArtifactBackend(Protocol):
@@ -152,7 +161,7 @@ def _build_artifact_metadata(
     row_count: int,
     fieldnames: list[str],
 ) -> dict[str, Any]:
-    content_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    content_sha256 = _sha256_file(path)
     return {
         "uri": str(path),
         "role": role,

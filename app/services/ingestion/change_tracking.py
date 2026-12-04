@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from sqlalchemy import delete, select, true
+from sqlalchemy import delete, select, text, true
 from sqlalchemy.orm import Session
 
 from app.models.ingestion import (
@@ -15,6 +15,36 @@ from app.models.ingestion import (
 )
 from app.services.ingestion.dedup import STATUSS_REAPROVEITAVEIS_EXECUCAO
 from app.services.ingestion.normalized_artifacts import read_normalized_hashes
+
+
+def _analyze_postgresql_reconcile_scope(db: Session, *, model: type[Any]) -> None:
+    bind = db.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+
+    quote = bind.dialect.identifier_preparer.quote
+    stage_table = IngestionFinanceiroStageRow.__tablename__
+    stage_columns = (
+        "ingestion_run_id",
+        "ingestion_file_member_id",
+        "row_kind",
+        "artifact_uri",
+        "arquivo_origem",
+        "ano_origem",
+        "hash_origem",
+    )
+    target_columns = ("arquivo_origem", "ano_origem", "tipo_formulario", "hash_origem")
+    existing_target_columns = [column for column in target_columns if column in model.__table__.columns]
+
+    db.execute(
+        text(
+            f"ANALYZE {quote(model.__tablename__)} "
+            f"({', '.join(quote(column) for column in existing_target_columns)})"
+        )
+    )
+    db.execute(
+        text(f"ANALYZE {quote(stage_table)} ({', '.join(quote(column) for column in stage_columns)})")
+    )
 
 
 def empty_change_summary() -> dict[str, Any]:
@@ -157,6 +187,7 @@ def reconcile_promoted_rows(
             extra_filters.append(model.tipo_formulario == "ITR")
 
     if normalized_artifact_uri is not None and use_typed_staging:
+        _analyze_postgresql_reconcile_scope(db, model=model)
         current_row_match = (
             select(1)
             .select_from(IngestionFinanceiroStageRow)

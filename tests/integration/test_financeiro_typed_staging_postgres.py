@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
+import re
 from collections.abc import Generator
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, event, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -31,12 +35,35 @@ def postgres_session() -> Generator[Session, None, None]:
     if not database_url:
         pytest.skip("CVM_TEST_POSTGRES_URL nao configurado")
 
-    engine = create_engine(database_url, pool_pre_ping=True)
-    with engine.connect() as connection:
+    parsed_url = make_url(database_url)
+    host = parsed_url.host
+    is_local_host = host in {"localhost", "host.docker.internal"}
+    if host is not None and not is_local_host:
+        try:
+            is_local_host = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            is_local_host = False
+    if not is_local_host:
+        pytest.fail("CVM_TEST_POSTGRES_URL deve apontar para um host PostgreSQL local")
+
+    admin_engine = create_engine(database_url, pool_pre_ping=True)
+    with admin_engine.connect() as connection:
         database_name = connection.scalar(text("SELECT current_database()"))
-    if database_name is None or "test" not in database_name.lower():
-        engine.dispose()
-        pytest.fail("CVM_TEST_POSTGRES_URL deve conectar a banco dedicado com 'test' no nome")
+    if database_name != "cvm_history_test":
+        admin_engine.dispose()
+        pytest.fail("CVM_TEST_POSTGRES_URL deve conectar ao banco descartavel cvm_history_test")
+
+    schema = f"financeiro_staging_{uuid4().hex}"
+    if not re.fullmatch(r"financeiro_staging_[0-9a-f]{32}", schema):
+        admin_engine.dispose()
+        pytest.fail("nome do schema de teste invalido")
+    with admin_engine.begin() as connection:
+        connection.exec_driver_sql(f'CREATE SCHEMA "{schema}"')
+    engine = create_engine(
+        database_url,
+        pool_pre_ping=True,
+        connect_args={"options": f"-csearch_path={schema}", "prepare_threshold": None},
+    ).execution_options(schema_translate_map={None: schema})
     Base.metadata.create_all(bind=engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     session = factory()
@@ -45,8 +72,13 @@ def postgres_session() -> Generator[Session, None, None]:
     finally:
         session.rollback()
         session.close()
-        Base.metadata.drop_all(bind=engine)
-        engine.dispose()
+        try:
+            Base.metadata.drop_all(bind=engine)
+        finally:
+            engine.dispose()
+            with admin_engine.begin() as connection:
+                connection.exec_driver_sql(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            admin_engine.dispose()
 
 
 def _normalized_row(
@@ -254,17 +286,54 @@ def test_financeiro_typed_stage_uses_postgres_copy_and_replaces_member_rows(
         row_kind="itr_demonstracao",
     )
     assert second_promotion == {"inserted": 0, "updated": 1, "unchanged": 0}
-    assert reconcile_promoted_rows(
-        postgres_session,
-        model=DemonstracaoFinanceira,
-        ingestion_run_id=run.id,
-        ingestion_file_member_id=member.id,
-        arquivo_origem=member.member_name,
-        ano_origem=2024,
-        row_kinds={"itr_demonstracao"},
-        normalized_artifact_uri=replacement_uri,
-        use_typed_staging=True,
-    ) == 1
+    executed_sql: list[str] = []
+    connection = postgres_session.connection()
+
+    def capture_sql(
+        _connection: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(connection, "before_cursor_execute", capture_sql)
+    try:
+        removed_rows = reconcile_promoted_rows(
+            postgres_session,
+            model=DemonstracaoFinanceira,
+            ingestion_run_id=run.id,
+            ingestion_file_member_id=member.id,
+            arquivo_origem=member.member_name,
+            ano_origem=2024,
+            row_kinds={"itr_demonstracao"},
+            normalized_artifact_uri=replacement_uri,
+            use_typed_staging=True,
+        )
+    finally:
+        event.remove(connection, "before_cursor_execute", capture_sql)
+    assert removed_rows == 1
+
+    normalized_sql = [statement.strip().lower() for statement in executed_sql]
+    target_analyze = next(
+        index
+        for index, statement in enumerate(normalized_sql)
+        if statement.startswith("analyze demonstracoes_financeiras ")
+    )
+    stage_analyze = next(
+        index
+        for index, statement in enumerate(normalized_sql)
+        if statement.startswith("analyze ingestion_financeiro_stage_rows ")
+    )
+    target_delete = next(
+        index
+        for index, statement in enumerate(normalized_sql)
+        if statement.startswith("delete from") and "demonstracoes_financeiras" in statement
+    )
+    assert target_analyze < target_delete
+    assert stage_analyze < target_delete
     canonical = postgres_session.scalars(
         select(DemonstracaoFinanceira).where(
             DemonstracaoFinanceira.arquivo_origem == member.member_name,

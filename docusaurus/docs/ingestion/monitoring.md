@@ -107,7 +107,7 @@ curl -G 'http://localhost:8007/ingestion/historico/versoes/00000000-0000-0000-00
   --data-urlencode 'key={"codigo_cvm":"12345"}'
 ```
 
-Uma versão ou base explicitamente indicada que não existe retorna `404`. Versões sem base comparável, versões incompatíveis ou sem cobertura suficiente para inferir retiradas retornam `409`. Chave, cursor ou filtros inválidos retornam `422`. Indisponibilidade ou checksum inválido no Artifact Store retorna `503`. Uma comparação compatível sem alterações retorna `200` com `items` vazio.
+Uma versão ou base explicitamente indicada que não existe retorna `404`. Versões sem base comparável, versões incompatíveis ou sem cobertura suficiente para inferir retiradas retornam `409`. Chave, cursor ou filtros inválidos retornam `422`. Falha temporária de leitura no Artifact Store retorna `503` com `detail=artifact_store_indisponivel`; manifesto/camada ausente ou corrompida, ou checksum inválido, retorna `503` com `detail=artifact_historico_invalido`. Uma comparação compatível sem alterações retorna `200` com `items` vazio.
 
 `change_summary` continua descrevendo drift estrutural de pacote e membros. `GET /ingestion/alteracoes` continua listando eventos do histórico legado de campos de domínio. Para comparar o conteúdo de duas versões capturadas, use os endpoints `/ingestion/historico/versoes/.../alteracoes`.
 - `member_snapshot_summary.by_status`

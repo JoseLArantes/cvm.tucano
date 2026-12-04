@@ -13,6 +13,8 @@ Cada versão pertence à combinação de fonte, ano, arquivo lógico, member e `
 
 Os adapters mantêm registros normalizados para CADASTRO, ISIN, DFP, ITR, FRE, FCA, IPE, VLMO, FII e CGVN. Os pacotes processados também mantêm `row_kind=raw_csv`, inclusive para members com adapter especializado e para members sem adapter. O ISIN conserva as linhas lidas dos arquivos TXT como `raw_text`. Assim, é possível consultar os valores recebidos e, quando houver adapter, os campos normalizados com a chave natural do domínio.
 
+Em projeções normalizadas, `values` contém apenas os valores comparáveis. Metadados de captura e campos internos (`arquivo_origem`, `ano_origem`, `linha_origem`, `companhia_id`, `hash_origem`, `normalized_hash`, `natural_key` e `row_kind`) ficam fora dessa projeção e não geram alterações de negócio. `raw_csv` e `raw_text` preservam os valores recebidos.
+
 Nos registros normalizados, a chave natural é usada somente quando o adapter declara uma identidade estável para aquele dataset. Nos demais casos, a identidade deriva do conteúdo canônico e da quantidade de ocorrências idênticas. Posição da linha não define identidade. Reordenar linhas não gera mudanças. Quando um valor muda sem uma chave estável, o diff mostra a ocorrência anterior como retirada e a nova como inclusão, pois não há evidência para afirmar que são o mesmo registro.
 
 ## Contrato de identidade por dataset
@@ -54,6 +56,41 @@ INGESTION_HISTORY_STORAGE_PREFIX=ingestion-history/
 ```
 
 O padrão grava em `STORAGE_DIR/ingestion-history`. No Compose do projeto, os containers montam o workspace em `/app`, portanto compartilham esse diretório. Em outros ambientes com mais de um pod, armazenamento local só é válido se todos os pods enxergarem o mesmo volume persistente.
+
+No S3, a publicação usa `If-None-Match: *` quando o modelo do cliente oferece escrita condicional, evitando criar outra versão física para uma chave SHA-256 já existente. Se o endpoint não aceitar essa condição ou a versão do cliente não a conhecer, o backend tenta localizar a chave com `HEAD` e só a reutiliza depois de validar tamanho e checksum. Se não puder confirmar que a chave está ausente ou íntegra, a publicação falha sem sobrescrever o objeto. Sem suporte a escrita condicional, duas publicações simultâneas ainda podem gravar cópias físicas iguais; isso não muda a referência lógica e deve ser verificado no provedor da implantação.
+
+### Coleta controlada de objetos órfãos
+
+Uploads interrompidos antes do commit podem deixar objetos sem referência. A coleta é manual e começa em modo de relatório, sem excluir nada:
+
+```bash
+docker compose run --rm cvm_api python -m app.services.ingestion.history_artifact_gc
+```
+
+O relatório mostra objetos examinados, referenciados, órfãos, elegíveis e bytes recuperáveis. A janela padrão é de 14 dias e o mínimo é de um dia. Para executar a exclusão, use PostgreSQL e passe `--apply` após revisar o dry-run:
+
+```bash
+docker compose run --rm cvm_api python -m app.services.ingestion.history_artifact_gc --grace-days 14 --apply
+```
+
+O coletor marca os objetos alcançáveis por todos os manifests de membros e pacotes. Se um manifest referenciado estiver indisponível, corrompido ou incompatível, ou se a paginação do inventário falhar, a operação aborta antes da primeira exclusão. Durante a aplicação, um lock advisory exclusivo bloqueia novas publicações históricas; os workers atuais adquirem o lock compartilhado antes de gravar objetos. Antes de executar em produção, confirme que todas as réplicas API e workers foram atualizadas para essa versão. A coleta não é periódica e nunca remove uma versão ainda referenciada. Para S3, conceda `ListBucket` e `ListBucketVersions` no prefixo histórico, mais `DeleteObject` e `DeleteObjectVersion` nesse prefixo. Todas as versões e delete markers da chave órfã exata são removidos. `eligible_bytes` informa o tamanho das versões atuais listadas, não a soma de cópias não correntes. O modo de relatório não reserva objetos; repita-o antes de cada aplicação.
+
+Uma exclusão S3 não é transacional: se o serviço falhar no meio da fase de remoção, alguns objetos órfãos elegíveis já podem ter sido removidos e os demais permanecerão para uma nova execução. A falha não autoriza excluir chaves marcadas como referenciadas. O inventário usa `ListObjectsV2`, portanto uma chave escondida por um delete marker atual não aparece entre os objetos candidatos; audite o versionamento do bucket separadamente se houve exclusão manual ou histórica fora deste backend. A integração com o S3 do ambiente de produção e o backup/restauração permanecem validações operacionais pendentes.
+
+### Benchmark de snapshots e diffs
+
+O harness `tests/scripts/benchmark_history_artifacts_postgres.py` mede baseline, delta com alteração/retirada, primeira página de registros e diff, pico de memória Python, WAL e bytes/objetos locais. Ele usa linhas sintéticas, sem depender dos arquivos da CVM. A execução cria e remove um schema aleatório e aceita apenas host local e banco dedicado chamado `cvm_benchmark_test`:
+
+```bash
+export CVM_TEST_POSTGRES_URL='postgresql+psycopg://<usuario>:<senha>@host.docker.internal:5432/cvm_benchmark_test'
+docker compose run --rm -e CVM_TEST_POSTGRES_URL cvm_api \
+  python -m tests.scripts.benchmark_history_artifacts_postgres --rows 100000 \
+  --change-percent 1 --remove-percent 1
+```
+
+O resultado é sintético e usa Artifact Store local; não representa latência/custo de S3 nem substitui uma medição com um ZIP CVM autorizado. O guard de host e banco impede que o script aplique DDL em uma conexão remota ou em um banco com outro nome.
+
+Em 04/12/2026, o ensaio com PostgreSQL 17.12, 100.000 linhas na base, 1% de conteúdo alterado e 1% de linhas removidas registrou pico de memória Python de 2,04 MiB e 1,14 MB de WAL; `ingestion_rows` permaneceu vazio. A primeira página de registros levou 55 ms e a primeira página do diff, 674 ms. O baseline gerou 9,61 MB em 257 objetos; após o delta, as duas versões somavam 10,09 MB em 514 objetos. Como as mudanças sintéticas foram distribuídas por chaves hash, elas tocaram as 256 partições; o delta escreveu uma camada por partição e o manifesto. As fases SQLite/publish levaram 22,33/16,32 s no baseline e 20,03/21,25 s no delta. Foi uma execução local, sem leitores ou escritores concorrentes; os tempos não são uma meta de produção e não estimam S3.
 
 No Helm, o histórico fica inicialmente desabilitado: `INGESTION_HISTORY_ENABLED_SOURCES` é vazio até que o backend durável tenha sido validado. O chart usa S3 compatível e exige bucket dedicado; não reutiliza bucket, endpoint ou credenciais do Radar. Ative primeiro o grupo `cadastro,isin`, depois `dfp,itr` e por fim `fre,fca,ipe,vlmo,cgvn,fii`:
 

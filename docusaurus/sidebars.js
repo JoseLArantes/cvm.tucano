@@ -81,6 +81,7 @@ const sidebars = {
         'ingestion/quarantine',
         'ingestion/identity',
         'ingestion/version-history',
+        'ingestion/benchmark-financeiro-sintetico',
         'ingestion/updates-service',
       ],
     },

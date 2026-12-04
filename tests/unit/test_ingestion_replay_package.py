@@ -15,6 +15,7 @@ from app.models.ingestion import (
     IngestionFile,
     IngestionFileMember,
     IngestionHistoryPackageVersion,
+    IngestionRun,
 )
 from app.models.ingestion_queue import IngestionQueueBatch, IngestionQueueItem
 from app.models.sincronizacao import ExecucaoSincronizacao
@@ -113,6 +114,126 @@ def test_repeated_member_replay_keeps_one_parent_finalizer_queue_item(
     assert len(items) == 1
     assert items[0].kind == "continuation"
     assert items[0].task_name == "app.worker.tasks.finalizar_sincronizacao_zip_task"
+
+
+def test_cancelled_parent_never_queues_zip_finalizer(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = _executions(db_session, child_status="sucesso")
+    parent.status = "cancelada"
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "app.worker.tasks._capturar_na_fila",
+        lambda _task_self, **kwargs: captured.append(kwargs),
+    )
+
+    queued = _schedule_parent_zip_finalizer_if_ready(db_session, parent_execucao_id=parent.id)
+
+    assert queued is False
+    assert captured == []
+    assert db_session.scalars(
+        select(IngestionQueueItem).where(
+            IngestionQueueItem.execucao_sincronizacao_id == parent.id
+        )
+    ).all() == []
+
+
+def test_out_of_order_complete_package_replay_does_not_regress_current_head(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(get_settings(), "ingestion_history_enabled_sources", "fca")
+    monkeypatch.setattr(history, "_artifact_store", lambda: LocalVersionedArtifactStore(tmp_path / "history"))
+    older_run = IngestionRun(
+        tipo_fonte="fca",
+        ano=2025,
+        status="sucesso",
+        phase="complete",
+        started_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    newer_run = IngestionRun(
+        tipo_fonte="fca",
+        ano=2025,
+        status="sucesso",
+        phase="complete",
+        started_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+    db_session.add_all([older_run, newer_run])
+    db_session.flush()
+    older_members = (
+        history.HistoryPackageMemberInput(
+            member_name="data.csv",
+            sha256="a" * 64,
+            size_bytes=10,
+            header=["id"],
+            status="captured",
+            coverage_status="complete",
+        ),
+    )
+    newer_members = (
+        history.HistoryPackageMemberInput(
+            member_name="data.csv",
+            sha256="b" * 64,
+            size_bytes=10,
+            header=["id"],
+            status="captured",
+            coverage_status="complete",
+        ),
+    )
+
+    newer = history.record_history_package(
+        db_session,
+        run=newer_run,
+        logical_file="fca_cia_aberta_2025.zip",
+        source_sha256="c" * 64,
+        members=newer_members,
+        complete=True,
+    )
+    assert newer is not None
+    db_session.commit()
+
+    older = history.record_history_package(
+        db_session,
+        run=older_run,
+        logical_file="fca_cia_aberta_2025.zip",
+        source_sha256="d" * 64,
+        members=older_members,
+        complete=True,
+    )
+    assert older is not None
+    db_session.commit()
+
+    assert older.parent_version_id is None
+    assert history.get_current_history_package(
+        db_session,
+        tipo_fonte="fca",
+        ano=2025,
+        logical_file="fca_cia_aberta_2025.zip",
+    ) == newer
+    assert history.get_observed_history_package(
+        db_session,
+        tipo_fonte="fca",
+        ano=2025,
+        logical_file="fca_cia_aberta_2025.zip",
+    ) == newer
+
+
+@pytest.mark.parametrize(
+    ("expected", "actual", "error"),
+    [
+        (None, "a" * 64, "member_sha256_missing_for_prepared_acquisition"),
+        ("a" * 64, "b" * 64, "member_sha256_mismatch_with_prepared_acquisition"),
+    ],
+)
+def test_replay_rejects_missing_or_changed_prepared_member_checksum(
+    expected: str | None,
+    actual: str,
+    error: str,
+) -> None:
+    with pytest.raises(ValueError, match=error):
+        worker_tasks._verify_prepared_checksum(artifact="member", expected=expected, actual=actual)
 
 
 def test_zip_finalizer_retry_after_ack_failure_publishes_partial_then_complete_package_once(
