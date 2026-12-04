@@ -1079,6 +1079,12 @@ Em produção, execute o comando dentro do ambiente que tenha acesso ao mesmo ba
 
 A exclusão S3 não é transacional. Se houver falha durante a remoção, alguns órfãos elegíveis podem já ter sido apagados; os restantes podem ser processados depois de um novo dry-run. Chaves ocultas por um delete marker atual não são listadas por `ListObjectsV2` e não entram nessa coleta. O backend usa escrita condicional por chave SHA-256 quando suportada; em fallback sem essa condição, uploads simultâneos ainda podem criar cópias físicas iguais.
 
+### Backup e restauração do histórico
+
+Metadados e heads no PostgreSQL e os objetos referenciados no Artifact Store formam um único conjunto de recuperação. Para restaurar um ponto do PostgreSQL, restaure também todos os objetos SHA-256 alcançáveis pelos manifests nesse ponto e mantenha seus bytes íntegros. Objetos extras no Artifact Store são seguros e podem ser avaliados pelo coletor depois da restauração; referência sem objeto correspondente não é recuperável pelo banco sozinho.
+
+Restaure os objetos antes do PostgreSQL e só reabra API, workers e coleta depois de ambos estarem disponíveis. Leituras validam tamanho e SHA-256 dos manifests e camadas; objeto ausente, inválido ou divergente falha fechado com erro de histórico inválido, sem reconstruir silenciosamente um diff. A coleta atual marca referências do banco ativo, não as referências exclusivas de backups antigos. Portanto, retenha cada objeto exigido por um backup PostgreSQL enquanto esse ponto de recuperação permanecer válido, ou desative `--apply` até que a política de backup do Artifact Store garanta essa retenção. O roteiro reproduzível de backup/restauração e sua validação com o serviço de produção permanecem na issue de rollout.
+
 Anos iniciais por fonte (environment vars):
 
 | Variavel | Descricao |
