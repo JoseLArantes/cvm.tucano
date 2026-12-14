@@ -17,10 +17,11 @@ spec:
       labels:
         {{- include "tucano-cvm.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: materialization-control-worker
-      {{- with .Values.materializationControlWorker.podAnnotations }}
       annotations:
+        checksum/config: {{ include "tucano-cvm.configChecksum" . | quote }}
+        {{- with .Values.materializationControlWorker.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:

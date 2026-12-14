@@ -126,6 +126,7 @@ pgbouncer:
   resources: {}
 
 env:
+  TZ: "America/Sao_Paulo"
   CVM_BASE_URL: "https://dados.cvm.gov.br/dados"
   DB_POOL_SIZE: "2"
   DB_MAX_OVERFLOW: "1"

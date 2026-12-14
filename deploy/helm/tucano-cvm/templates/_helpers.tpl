@@ -64,6 +64,11 @@ ConfigMap name used by application components.
 {{- printf "%s-env" (include "tucano-cvm.fullname" .) }}
 {{- end }}
 
+{{/* Restart application pods whenever their shared environment ConfigMap changes. */}}
+{{- define "tucano-cvm.configChecksum" -}}
+{{- include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+{{- end }}
+
 {{/* PostgreSQL CA mounted by app containers when direct TLS is enabled. */}}
 {{- define "tucano-cvm.postgresCaVolume" -}}
 {{- if .Values.postgresTls.enabled }}
