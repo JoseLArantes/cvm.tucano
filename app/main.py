@@ -79,6 +79,13 @@ OPENAPI_TAGS = [
         "description": "Verificação simples de disponibilidade da API.",
     },
     {
+        "name": "worker-schedules",
+        "description": (
+            "Configuração e acompanhamento de tarefas recorrentes dos workers. O job disponível é Atualizações, "
+            "com verificação manual ou ingestão automática validada."
+        ),
+    },
+    {
         "name": "companhias",
         "description": "Consulta cadastral da entidade raiz `companhias`.",
     },

@@ -10,11 +10,16 @@ def run_daily_scanner_task(scan_run_id: str | None = None) -> dict[str, Any]:
     import uuid
     db = SessionLocal()
     try:
-        return run_scanner(
+        result = run_scanner(
             db,
             scan_run_id=uuid.UUID(scan_run_id) if scan_run_id else None,
             trigger="manual" if scan_run_id else "scheduled",
         )
+        if result.get("status") == "deferred":
+            deferred_id = scan_run_id or result.get("scan_run_id")
+            if deferred_id:
+                run_daily_scanner_task.apply_async(args=[str(deferred_id)], countdown=30)
+        return result
     finally:
         db.close()
 

@@ -63,6 +63,18 @@ controlWorker:
   resources: {}
   podAnnotations: {}
 
+updatesWorker:
+  enabled: true
+  replicaCount: 1
+  concurrency: 1
+  queueName: updates
+  command:
+    - sh
+    - -c
+    - "celery -A app.worker.celery_app worker --loglevel=info --concurrency=${UPDATES_WORKER_CONCURRENCY:-1} -Ofair -Q ${UPDATES_QUEUE_NAME:-updates}"
+  resources: {}
+  podAnnotations: {}
+
 materializationControlWorker:
   enabled: true
   replicaCount: 1

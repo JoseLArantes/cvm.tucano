@@ -2219,3 +2219,16 @@ type AnaliseSeriesObservation = {
 - `GET /isin` consulta a referência com filtros `cnpj_companhia` e `codigo_isin` e paginação.
 - `POST /ingestion/sincronizacoes/isin` agenda a importação dos arquivos de emissores e numeração e exige permissão administrativa.
 
+---
+
+# 14/12/2026 — Agendamentos de workers para Atualizações
+
+Nova API autenticada para consultar e administrar verificações recorrentes de mudanças da CVM. O job disponível é `updates`; horários de recorrência usam `America/Sao_Paulo`.
+
+- `GET /workers/schedules/catalog` lista modos, recorrências, fontes e anos mantidos; `POST /workers/schedules/preview` calcula próximas execuções sem salvar.
+- `GET`, `POST`, `PATCH` e `DELETE /workers/schedules` permitem listar, criar, editar e remover agendamentos. `daily`, `weekly` e `interval` (mínimo 15 minutos) são aceitos; filtros `scopes` podem limitar fontes e anos.
+- `POST /workers/schedules/{id}/pause` e `/resume` controlam execuções futuras; pausar cancela execuções recorrentes ainda enfileiradas, preservando as já iniciadas. `/run` agenda uma execução imediata. Operações de alteração exigem administrador ou token de sistema.
+- `GET /workers/schedules/{id}/runs` e `GET /workers/schedules/{id}/runs/{run_id}` expõem histórico, resumo por fonte/ano, decisões e resultados vinculados.
+- `mode=check_only` conserva aprovação manual. `mode=auto_ingest` revalida o artefato e só encaminha mudanças reais de conteúdo com baseline e arquivos obrigatórios presentes. `queued` significa aceitação na fila; o detalhe da execução informa o resultado efetivo.
+- O agendamento diário inicial às 00:30 é editável. O monitor `/updates/scanner/status` agora informa quantidade de agendamentos ativos e a próxima execução prevista; execuções manuais não renovam a saúde recorrente.
+

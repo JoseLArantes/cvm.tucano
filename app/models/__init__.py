@@ -116,6 +116,7 @@ from app.models.setores import (
 from app.models.sincronizacao import ExecucaoSincronizacao, HistoricoAlteracaoCampo, RegistroQuarentena
 from app.models.usuario import Usuario
 from app.models.vlmo import VlmoConsolidado, VlmoDocumento
+from app.models.worker_schedule import WorkerSchedule, WorkerScheduleControl, WorkerScheduleRun
 from app.updates.models import (
     AcknowledgedArtifactReference,
     PendingUpdate,
@@ -246,6 +247,9 @@ __all__ = [
     "SourceDeliverySnapshot",
     "SourceMemberSnapshot",
     "Usuario",
+    "WorkerSchedule",
+    "WorkerScheduleControl",
+    "WorkerScheduleRun",
     "VlmoConsolidado",
     "VlmoDocumento",
     "PendingUpdate",

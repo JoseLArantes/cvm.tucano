@@ -20,9 +20,9 @@ O **Serviço de Atualizações de Dados (CVM Data Updates Service)** introduz um
 
 O serviço é dividido em três etapas sequenciais:
 
-1. **Varredura (Scanning)**: Um job diário às `00:30` no timezone `America/Sao_Paulo` (`run_daily_scanner_task`) varre todas as fontes cadastradas no `source_registry`. Os anos monitorados são derivados das ingestões bem-sucedidas já existentes no banco. A varredura compara `ETag`, `Last-Modified` ou `Content-Length`; no `cadastro`, quando esses headers são insuficientes, baixa os dois CSVs em streaming e compara SHA-256 com o baseline. Toda execução é persistida, inclusive quando nenhuma mudança é encontrada.
-2. **Análise Detalhada (Deep Analysis)**: Quando configurado (`AUTO_ANALYZE_ON_DETECT = True`) ou solicitado via API/CLI, o serviço baixa temporariamente o arquivo (ex: ZIP anual do DFP), extrai os members CSV e calcula hashes, cabeçalhos e linhas. Ele compara SHA-256 com o baseline canônico da última importação bem-sucedida. Mudanças reais resultam em `ready_for_ingestion`; equivalência de todos os members resulta em `content_unchanged`.
-3. **Resolução Controlada**: `ready_for_ingestion` permite disparar ingestão. `content_unchanged` oferece a ação `update_reference`, que reconhece os metadados remotos sem Celery e finaliza como `reference_updated`. Descartar não atualiza referência e pode permitir nova detecção do mesmo artefato.
+1. **Varredura (Scanning)**: Agendamentos salvos em PostgreSQL definem quando o scanner consulta fontes suportadas. O agendamento inicial é diário às `00:30` e pode ser editado pela API `/workers/schedules`. Os anos monitorados vêm das ingestões bem-sucedidas. A varredura compara `ETag`, `Last-Modified` ou `Content-Length`; em `cadastro`, quando esses headers são insuficientes, baixa os CSVs e compara SHA-256. Toda execução é persistida.
+2. **Análise Detalhada (Deep Analysis)**: Agendamentos verificam o conteúdo mesmo quando `AUTO_ANALYZE_ON_DETECT` está desativado. O scanner baixa temporariamente os arquivos, extrai members CSV e compara hashes com o baseline canônico da última importação bem-sucedida. Mudanças reais resultam em `ready_for_ingestion`; equivalência dos members resulta em `content_unchanged`.
+3. **Resolução Controlada**: No modo `check_only`, `ready_for_ingestion` continua aguardando aprovação manual. O modo `auto_ingest` revalida o conteúdo e somente enfileira mudanças confirmadas com baseline e arquivos obrigatórios presentes. `content_unchanged` continua exigindo reconhecimento manual de referência. A mesma versão descartada ou que falhou permanece para revisão manual até surgir uma versão diferente.
 
 ---
 
@@ -34,16 +34,16 @@ As variáveis de ambiente configuráveis em `.env` que controlam o comportamento
 |----------|--------|-----------|
 | `UPDATES_SERVICE_ENABLED` | `true` | Habilita/desabilita o serviço. |
 | `UPDATES_SCANNER_STALE_AFTER_HOURS` | `36` | Janela sem conclusão após a qual a saúde do scanner passa a `stale`. |
-| `AUTO_TRIGGER_UPDATES` | `false` | Se `true`, o Celery Beat agenda ingestões diretas por fonte/ano. Se `false`, agenda o scanner diário e a ingestão depende de aprovação manual. |
-| `AUTO_ANALYZE_ON_DETECT` | `true` | Realiza a análise de membros (Deep Analysis) automaticamente assim que o scanner detecta mudanças remotas. |
+| `AUTO_TRIGGER_UPDATES` | `false` | Mantém o modo legado de ingestão direta por fonte/ano no Celery Beat. Agendamentos configurados pela API são independentes desta opção. |
+| `AUTO_ANALYZE_ON_DETECT` | `true` | Realiza análise profunda em detecções do scanner manual/legado. Agendamentos de Atualizações sempre analisam o conteúdo antes de preparar ou ingerir. |
 | `SESSION_TIMEOUT_HOURS` | `24` | Tempo limite de validade de uma sessão de atualização criada pelo operador. |
 | `TEMP_DIR` | `data/temp_updates` | Diretório temporário para downloads e extrações locais durante a análise profunda. |
 
-`ANOS_INICIAIS_DFP`, `ANOS_INICIAIS_ITR` e variáveis equivalentes não definem a cobertura do scanner. Elas controlam bootstrap de ingestão. A vigilância diária acompanha automaticamente todos os anos que possuem `IngestionRun` bem-sucedida para cada fonte.
+`ANOS_INICIAIS_DFP`, `ANOS_INICIAIS_ITR` e variáveis equivalentes não definem a cobertura do scanner. Elas controlam bootstrap de ingestão. Sem filtros, os agendamentos acompanham todos os anos que possuem `IngestionRun` bem-sucedida para cada fonte.
 
-As tasks do Updates Service usam a fila `ingestion_control`. Elas são processadas pelos workers de ingestão e não dependem dos workers de materialização.
+O dispatcher e as análises do Updates Service usam a fila dedicada `updates`, processada pelo worker de Atualizações. A fila persistente de ingestão continua sendo responsável pelos dados confirmados no modo `auto_ingest`.
 
-`GET /updates/scanner/status` expõe separadamente `scanner_enabled`, `schedule_enabled` e `schedule_status`. Este último usa somente execuções com `summary.trigger=scheduled`; uma checagem manual recente não encobre ausência ou atraso do job diário.
+`GET /updates/scanner/status` informa a quantidade de agendamentos ativos e o próximo horário previsto. `schedule_status` considera somente execuções recorrentes; execuções manuais não encobrem ausência ou atraso. Consulte [Agendamentos de workers](/docs/api-endpoints/worker-schedules) para os contratos da API.
 
 ---
 

@@ -13,7 +13,7 @@ Todos os endpoints listados abaixo exigem autenticação do tipo **Bearer Token*
 
 ### Obter Status do Scanner
 * **Rota:** `GET /updates/scanner/status`
-* **Descrição:** Retorna o estado operacional, saúde, cobertura e contadores da última execução persistida.
+* **Descrição:** Retorna saúde, cobertura e contadores da última execução. `configured_schedule_count` e `next_schedule_at` refletem os agendamentos ativos; execuções manuais não renovam a saúde recorrente.
 * **Exemplo de Resposta:**
   ```json
   {
@@ -22,6 +22,8 @@ Todos os endpoints listados abaixo exigem autenticação do tipo **Bearer Token*
     "scanner_enabled": true,
     "schedule_enabled": true,
     "schedule_status": "healthy",
+    "configured_schedule_count": 1,
+    "next_schedule_at": "15/07/2026 00:30:00",
     "last_run": "15/07/2026 00:30:03",
     "last_scan_run_id": "180bfa1e-61d5-4554-ba5f-b52f6b866c1f",
     "last_scan_status": "completed",

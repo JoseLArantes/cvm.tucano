@@ -5,7 +5,17 @@ from sqlalchemy import engine_from_config, pool
 from alembic import context
 from app.core.config import get_settings
 from app.db.base import Base
-from app.models import companhia, financeiro, fre, identidade, ingestion, ipe, sincronizacao, usuario  # noqa: F401
+from app.models import (  # noqa: F401
+    companhia,
+    financeiro,
+    fre,
+    identidade,
+    ingestion,
+    ipe,
+    sincronizacao,
+    usuario,
+    worker_schedule,
+)
 
 config = context.config
 settings = get_settings()

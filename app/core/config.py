@@ -282,6 +282,7 @@ class Settings(BaseSettings):
     )
     ingestion_queue_name: str = Field(default="ingestion", alias="INGESTION_QUEUE_NAME")
     ingestion_control_queue_name: str = Field(default="ingestion_control", alias="INGESTION_CONTROL_QUEUE_NAME")
+    updates_queue_name: str = Field(default="updates", alias="UPDATES_QUEUE_NAME")
     ingestion_monitor_snapshot_cache_ttl_seconds: int = Field(
         default=0,
         ge=0,

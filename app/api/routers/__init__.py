@@ -19,6 +19,7 @@ from app.api.routers.setores import router as setores_router
 from app.api.routers.usuarios import router as usuarios_router
 from app.api.routers.vlmo import router as vlmo_router
 from app.updates.router import router as updates_router
+from app.worker_schedules.router import router as worker_schedules_router
 
 public_router = APIRouter()
 public_router.include_router(auth_router, tags=["auth"])
@@ -42,3 +43,4 @@ protected_router.include_router(fre_router, tags=["fre"])
 protected_router.include_router(admin_router, tags=["ingestion"])
 protected_router.include_router(usuarios_router, tags=["usuarios"])
 protected_router.include_router(updates_router, prefix="/updates", tags=["updates"])
+protected_router.include_router(worker_schedules_router, prefix="/workers/schedules", tags=["worker-schedules"])

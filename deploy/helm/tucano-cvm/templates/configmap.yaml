@@ -35,6 +35,7 @@ data:
   INGESTION_EXECUTION_SLOTS: {{ $executionSlots | toString | quote }}
   INGESTION_WORKER_CONCURRENCY: {{ .Values.worker.concurrency | toString | quote }}
   INGESTION_CONTROL_WORKER_CONCURRENCY: {{ .Values.controlWorker.concurrency | toString | quote }}
+  UPDATES_QUEUE_NAME: {{ .Values.updatesWorker.queueName | quote }}
   ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS: {{ $materializationWindow | toString | quote }}
   ANALISE_MATERIALIZACAO_WORKER_REPLICAS: {{ .Values.materializationWorker.replicaCount | toString | quote }}
   ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY: {{ .Values.materializationWorker.concurrency | toString | quote }}

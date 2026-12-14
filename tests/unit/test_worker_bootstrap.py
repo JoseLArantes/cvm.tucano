@@ -208,9 +208,10 @@ def test_celery_routes_isolam_ingestao_e_materializacao() -> None:
     assert routes["app.worker.tasks.disparar_dependentes_task"]["queue"] == "ingestion_control"
     assert routes["app.worker.tasks.finalizar_sincronizacao_zip_task"]["queue"] == "ingestion_control"
     assert routes["app.worker.tasks.sincronizar_member_task"]["queue"] == "ingestion"
-    assert routes["app.updates.tasks.run_daily_scanner_task"]["queue"] == "ingestion_control"
-    assert routes["app.updates.tasks.run_deep_analysis_task"]["queue"] == "ingestion_control"
+    assert routes["app.updates.tasks.run_daily_scanner_task"]["queue"] == settings.updates_queue_name
+    assert routes["app.updates.tasks.run_deep_analysis_task"]["queue"] == settings.updates_queue_name
     assert routes["app.updates.tasks.cleanup_temp_files_task"]["queue"] == "ingestion_control"
+    assert routes["app.worker_schedules.tasks.execute_schedule_run_task"]["queue"] == settings.updates_queue_name
     assert routes["app.worker.tasks.materializar_analise_campanha_task"]["queue"] == settings.analise_materializacao_control_queue_name
     assert routes["app.worker.tasks.despachar_materializacao_pendente_task"]["queue"] == settings.analise_materializacao_control_queue_name
     assert routes["app.worker.tasks.reconciliar_materializacao_stale_task"]["queue"] == settings.analise_materializacao_control_queue_name
@@ -241,7 +242,9 @@ def test_construir_beat_schedule_updates_modo(monkeypatch: pytest.MonkeyPatch) -
     schedule = construir_beat_schedule()
 
     assert "sincronizar-cadastro-diario" not in schedule
-    assert "cvm-updates-scanner" in schedule
+    assert "cvm-updates-scanner" not in schedule
+    assert "worker-schedules-dispatcher" in schedule
+    assert schedule["worker-schedules-dispatcher"]["schedule"].total_seconds() == 60
     assert "cvm-updates-temp-cleanup" in schedule
 
 
@@ -252,5 +255,6 @@ def test_construir_beat_schedule_respeita_updates_desabilitado(monkeypatch: pyte
 
     schedule = construir_beat_schedule()
 
+    assert "worker-schedules-dispatcher" not in schedule
     assert "cvm-updates-scanner" not in schedule
     assert "cvm-updates-temp-cleanup" not in schedule

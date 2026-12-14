@@ -470,18 +470,26 @@ class UpdateScannerStatusSchema(BaseModel):
     )
     health_status: Literal["healthy", "degraded", "stale", "running", "never_run", "disabled"] = Field(
         description=(
-            "Saúde da vigilância diária. `degraded` indica escopos inconclusivos, com erro ou sem baseline; "
-            "`stale` indica ausência de conclusão dentro da janela esperada."
+            "Saúde do scanner. `degraded` indica escopos inconclusivos ou com erro; `stale` indica agendamento "
+            "recorrente atrasado além da janela esperada."
         )
     )
     scanner_enabled: bool = Field(description="Indica se `UPDATES_SERVICE_ENABLED` está ativo nesta instância.")
     schedule_enabled: bool = Field(
-        description="Indica se o scanner diário está registrado no Celery Beat nesta instância."
+        description="Indica se há ao menos um agendamento recorrente de Atualizações habilitado."
     )
     schedule_status: Literal["healthy", "degraded", "stale", "running", "never_run", "disabled"] = Field(
         description=(
-            "Saúde específica do agendamento diário. Execuções manuais não alteram este campo nem mascaram um Beat obsoleto."
+            "Saúde dos agendamentos recorrentes. Execuções manuais não alteram este campo nem mascaram atraso."
         )
+    )
+    configured_schedule_count: int = Field(
+        default=0,
+        description="Quantidade de agendamentos de Atualizações habilitados.",
+    )
+    next_schedule_at: BrazilianDateTime | None = Field(
+        default=None,
+        description="Próxima execução configurada entre os agendamentos habilitados.",
     )
     last_run: BrazilianDateTime | None = Field(
         default=None,
@@ -526,7 +534,9 @@ class UpdateScannerStatusSchema(BaseModel):
         default=None,
         description="Conclusão da última execução agendada, em `DD/MM/AAAA HH:MM:SS`.",
     )
-    expected_interval_hours: int = Field(description="Periodicidade esperada entre varreduras automáticas.")
+    expected_interval_hours: int = Field(
+        description="Campo legado de compatibilidade. Use `next_schedule_at` para o próximo horário configurado."
+    )
     stale_after_hours: int = Field(description="Janela após a qual a última execução é classificada como obsoleta.")
     trigger: Literal["scheduled", "manual"] | None = None
     coverage_status: Literal["complete", "degraded"] | None = None

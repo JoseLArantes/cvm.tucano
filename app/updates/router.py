@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.api.auth import AutenticacaoApi, autenticar_requisicao, exigir_admin_api
 from app.api.deps import DbSession, PaginacaoQuery
 from app.core.config import get_settings
+from app.models.worker_schedule import WorkerSchedule, WorkerScheduleRun
 from app.schemas.comum import Paginacao
 from app.updates.lifecycle import reconcile_pending_updates
 from app.updates.models import PendingUpdate, PendingUpdateMember, UpdateScanRun, UpdateSession, UpdateSessionItem
@@ -52,10 +53,10 @@ router = APIRouter()
     dependencies=[Depends(autenticar_requisicao)],
     summary="Obter status do Scanner",
     description=(
-        "Retorna a saúde da vigilância diária e aponta para a última execução persistida. "
+        "Retorna a saúde do scanner e dos agendamentos recorrentes habilitados e aponta para a última execução persistida. "
         "`health_status=healthy` exige cobertura completa e conclusiva dentro da janela esperada; `degraded` indica "
         "checagens inconclusivas, erros ou fontes sem baseline; `stale` indica ausência de conclusão recente. "
-        "`schedule_status` considera somente execuções agendadas e não é renovado por checagens manuais. "
+        "`schedule_status` considera somente execuções recorrentes configuradas e não é renovado por checagens manuais. "
         "Use `last_scan_run_id` para consultar o log por fonte/ano."
     ),
     response_description="Estado resumido do scanner com referência para a última execução persistida.",
@@ -66,11 +67,47 @@ def get_scanner_status(db: DbSession) -> dict[str, Any]:
     Ideal para painéis de monitoramento exibirem quando ocorreu a última checagem remota automatizada.
     """
     settings = get_settings()
+    schedules = list(
+        db.scalars(
+            select(WorkerSchedule).where(
+                WorkerSchedule.job_type == "updates",
+                WorkerSchedule.enabled.is_(True),
+                WorkerSchedule.deleted_at.is_(None),
+            )
+        ).all()
+    )
+    latest_schedule_execution = None
+    if schedules:
+        latest_schedule_execution = db.scalar(
+            select(WorkerScheduleRun)
+            .where(
+                WorkerScheduleRun.trigger == "scheduled",
+                WorkerScheduleRun.schedule_id.in_([schedule.id for schedule in schedules]),
+            )
+            .order_by(WorkerScheduleRun.created_at.desc())
+            .limit(1)
+        )
+    next_schedule_at = min(
+        (schedule.next_run_at for schedule in schedules if schedule.next_run_at is not None),
+        default=None,
+    )
     return get_scanner_status_snapshot(
         db,
         stale_after_hours=settings.updates_scanner_stale_after_hours,
         scanner_enabled=settings.updates_service_enabled,
-        schedule_enabled=settings.updates_service_enabled and not settings.auto_trigger_updates,
+        schedule_enabled=settings.updates_service_enabled and bool(schedules),
+        configured_schedule_count=len(schedules),
+        next_schedule_at=next_schedule_at,
+        latest_schedule_execution_status=(
+            (
+                "degraded"
+                if latest_schedule_execution.status == "completed"
+                and (latest_schedule_execution.summary or {}).get("coverage_status") == "degraded"
+                else latest_schedule_execution.status
+            )
+            if latest_schedule_execution is not None
+            else None
+        ),
     )
 
 

@@ -69,6 +69,7 @@ const sidebars = {
         'api-endpoints/fiis',
         'api-endpoints/cgvn',
         'api-endpoints/updates',
+        'api-endpoints/worker-schedules',
       ],
     },
     {
