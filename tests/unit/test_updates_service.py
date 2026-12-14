@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -162,6 +163,159 @@ def test_scanner_does_not_flag_unknown_probe_as_artifact_changed(
     assert detected["items"][0]["artifact_decision"] == "unknown"
     assert detected["items"][0]["member_scan"]["stop_reason"] == "probe_inconclusive"
     assert db_session.scalar(select(PendingUpdate).where(PendingUpdate.fonte == "dfp")) is None
+
+
+@patch("app.updates.service.probe_remote_source")
+@patch("app.updates.service.run_deep_analysis")
+@patch("app.updates.service.listar_fontes")
+@patch("app.updates.service.get_settings")
+def test_scanner_preserves_ready_analysis_evidence_when_revisited(
+    mock_get_settings: MagicMock,
+    mock_listar_fontes: MagicMock,
+    mock_run_deep_analysis: MagicMock,
+    mock_probe: MagicMock,
+    db_session: Session,
+) -> None:
+    settings_mock = MagicMock()
+    settings_mock.cvm_base_url = "https://cvm.example"
+    settings_mock.auto_analyze_on_detect = True
+    mock_get_settings.return_value = settings_mock
+    source = MagicMock()
+    source.fonte = "dfp"
+    mock_listar_fontes.return_value = [source]
+
+    baseline = IngestionRun(tipo_fonte="dfp", ano=2025, status="sucesso", phase="complete")
+    db_session.add(baseline)
+    db_session.flush()
+    db_session.add(
+        SourceArtifactSnapshot(
+            ingestion_run_id=baseline.id,
+            tipo_fonte="dfp",
+            ano=2025,
+            resource_url="https://cvm.example/dfp.zip",
+            status="sucesso",
+        )
+    )
+    saved_evidence = {"total_changes": 1, "content_changed": True, "members_modified": ["saved.csv"]}
+    pending = PendingUpdate(
+        fonte="dfp",
+        ano=2025,
+        status="ready_for_ingestion",
+        artifact_url="https://cvm.example/dfp.zip",
+        probe_etag="old-etag",
+        last_successful_run_id=baseline.id,
+        change_summary=saved_evidence,
+    )
+    db_session.add(pending)
+    db_session.commit()
+    mock_probe.return_value = {
+        "decision": "changed",
+        "resource_etag": "new-etag",
+        "resource_content_length": "1000",
+        "change_summary": {"probe_only": True},
+    }
+    mock_run_deep_analysis.side_effect = lambda db, pending_id: db.get(PendingUpdate, pending_id)
+
+    run_scanner(db_session, trigger="manual")
+
+    db_session.refresh(pending)
+    assert pending.change_summary == saved_evidence
+    assert pending.status == "ready_for_ingestion"
+
+
+def test_scheduled_scanner_revalidates_ready_update_with_unchanged_probe(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.updates.service as updates_service
+
+    settings = SimpleNamespace(cvm_base_url="https://cvm.example", auto_analyze_on_detect=False)
+    monkeypatch.setattr(updates_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(updates_service, "listar_fontes", lambda: [SimpleNamespace(fonte="dfp")])
+    monkeypatch.setattr(
+        updates_service,
+        "probe_remote_source",
+        lambda *args, **kwargs: {
+            "decision": "unchanged",
+            "decision_reason": "resource_unchanged",
+            "resource_etag": "same-etag",
+            "resource_content_length": 100,
+        },
+    )
+    baseline = IngestionRun(tipo_fonte="dfp", ano=2025, status="sucesso", phase="complete")
+    db_session.add(baseline)
+    db_session.flush()
+    db_session.add(
+        SourceArtifactSnapshot(
+            ingestion_run_id=baseline.id,
+            tipo_fonte="dfp",
+            ano=2025,
+            resource_url="https://cvm.example/dfp.zip",
+            status="sucesso",
+        )
+    )
+    pending = PendingUpdate(
+        fonte="dfp",
+        ano=2025,
+        status="ready_for_ingestion",
+        artifact_url="https://cvm.example/dfp.zip",
+        probe_etag="same-etag",
+        last_successful_run_id=baseline.id,
+        change_summary=None,
+    )
+    db_session.add(pending)
+    db_session.commit()
+    analysis_calls: list[dict[str, bool]] = []
+
+    def reanalyze(db: Session, pending_id: uuid.UUID, *, force_revalidate: bool = False) -> PendingUpdate:
+        analysis_calls.append({"force_revalidate": force_revalidate})
+        candidate = db.get(PendingUpdate, pending_id)
+        assert candidate is not None
+        candidate.status = "ready_for_ingestion"
+        candidate.change_summary = {
+            "content_changed": True,
+            "total_changes": 2,
+            "required_missing": [],
+        }
+        db.commit()
+        return candidate
+
+    monkeypatch.setattr(updates_service, "run_deep_analysis", reanalyze)
+    scan_run = updates_service.create_scan_run(db_session, trigger="scheduled")
+
+    result = updates_service.run_scanner(
+        db_session,
+        scan_run_id=scan_run.id,
+        trigger="scheduled",
+        scopes=[("dfp", 2025, "https://cvm.example/dfp.zip")],
+        force_analysis=True,
+    )
+
+    assert analysis_calls == [{"force_revalidate": True}]
+    item = result["items"][0]
+    assert item["pending_update_id"] == str(pending.id)
+    assert item["artifact_decision"] == "changed"
+    assert item["decision_reason"] == "deep_content_change_confirmed"
+    assert item["existing_pending_action"] == "revalidated"
+    db_session.refresh(pending)
+    assert pending.last_successful_run_id == baseline.id
+    assert (pending.change_summary or {})["total_changes"] == 2
+
+    pending.status = "content_unchanged"
+    pending.change_summary = {"content_changed": False, "total_changes": 0}
+    db_session.commit()
+    followup_run = updates_service.create_scan_run(db_session, trigger="scheduled")
+    followup = updates_service.run_scanner(
+        db_session,
+        scan_run_id=followup_run.id,
+        trigger="scheduled",
+        scopes=[("dfp", 2025, "https://cvm.example/dfp.zip")],
+        force_analysis=True,
+    )
+
+    assert followup["items"][0]["existing_pending_action"] == "awaiting_reference_update"
+    db_session.refresh(pending)
+    assert pending.status == "content_unchanged"
 
 
 @patch("app.updates.service._head_remote_resource")
@@ -1166,7 +1320,7 @@ def test_api_scanner_endpoints(client: TestClient, auth_headers: dict[str, str],
     assert res.status_code == 200
     assert res.json()["status"] == "idle"
     assert res.json()["health_status"] == "never_run"
-    assert res.json()["schedule_status"] == "never_run"
+    assert res.json()["schedule_status"] == "disabled"
 
     with patch("app.updates.router.run_daily_scanner_task.delay") as mock_delay:
         mock_delay.return_value = MagicMock(id="scanner-task-1")
@@ -1208,7 +1362,7 @@ def test_api_scanner_endpoints(client: TestClient, auth_headers: dict[str, str],
     res_status = client.get("/updates/scanner/status", headers=auth_headers)
     assert res_status.status_code == 200
     assert res_status.json()["health_status"] == "healthy"
-    assert res_status.json()["schedule_status"] == "healthy"
+    assert res_status.json()["schedule_status"] == "disabled"
     assert res_status.json()["coverage_status"] == "complete"
     assert res_status.json()["scanned_scopes"] == 1
 

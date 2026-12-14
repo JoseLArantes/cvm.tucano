@@ -37,13 +37,35 @@ services:
       cvm_redis:
         condition: service_healthy
 
+  cvm_updates_worker:
+    build:
+      context: .
+      target: development
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${UPDATES_WORKER_CONCURRENCY:-1} -Ofair -Q ${UPDATES_QUEUE_NAME:-updates}
+    env_file:
+      - .env
+    mem_limit: ${UPDATES_WORKER_MEM_LIMIT:-2g}
+    mem_reservation: ${UPDATES_WORKER_MEM_RESERVATION:-1g}
+    cpus: ${UPDATES_WORKER_CPUS:-1.0}
+    volumes:
+      - .:/app
+      - /Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data:/Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data
+    deploy:
+      replicas: ${UPDATES_WORKER_REPLICAS:-1}
+    depends_on:
+      cvm_redis:
+        condition: service_healthy
+
   cvm_analise_materializacao_worker:
     build:
       context: .
       target: development
-    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY:-3} -Ofair -Q analise_materializacao
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=${ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY:-2} -Ofair -Q ${ANALISE_MATERIALIZACAO_QUEUE_NAME:-analise_materializacao}
     env_file:
       - .env
+    environment:
+      ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY: ${ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY:-2}
+      ANALISE_MATERIALIZACAO_WORKER_REPLICAS: ${ANALISE_MATERIALIZACAO_WORKER_REPLICAS:-1}
     mem_limit: ${ANALISE_MATERIALIZACAO_WORKER_MEM_LIMIT:-2g}
     mem_reservation: ${ANALISE_MATERIALIZACAO_WORKER_MEM_RESERVATION:-1g}
     cpus: ${ANALISE_MATERIALIZACAO_WORKER_CPUS:-2.0}
@@ -51,7 +73,26 @@ services:
       - .:/app
       - /Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data:/Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data
     deploy:
-      replicas: ${ANALISE_MATERIALIZACAO_WORKER_REPLICAS:-3}
+      replicas: ${ANALISE_MATERIALIZACAO_WORKER_REPLICAS:-1}
+    depends_on:
+      cvm_redis:
+        condition: service_healthy
+
+  cvm_analise_materializacao_control_worker:
+    build:
+      context: .
+      target: development
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=1 -Ofair -Q ${ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME:-analise_materializacao_control}
+    env_file:
+      - .env
+    mem_limit: ${ANALISE_MATERIALIZACAO_CONTROL_WORKER_MEM_LIMIT:-512m}
+    mem_reservation: ${ANALISE_MATERIALIZACAO_CONTROL_WORKER_MEM_RESERVATION:-256m}
+    cpus: ${ANALISE_MATERIALIZACAO_CONTROL_WORKER_CPUS:-0.5}
+    volumes:
+      - .:/app
+      - /Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data:/Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data
+    deploy:
+      replicas: 1
     depends_on:
       cvm_redis:
         condition: service_healthy

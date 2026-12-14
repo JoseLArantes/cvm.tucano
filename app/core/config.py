@@ -25,10 +25,16 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     database_url: str = Field(default="postgresql+psycopg://cvm:cvm@localhost:5432/cvm", alias="DATABASE_URL")
-    database_pool_size: int = Field(default=5, ge=1, alias="DB_POOL_SIZE")
-    database_max_overflow: int = Field(default=3, ge=0, alias="DB_MAX_OVERFLOW")
+    database_pool_size: int = Field(default=2, ge=1, alias="DB_POOL_SIZE")
+    database_max_overflow: int = Field(default=1, ge=0, alias="DB_MAX_OVERFLOW")
     database_pool_timeout_seconds: float = Field(default=10.0, gt=0, alias="DB_POOL_TIMEOUT_SECONDS")
     database_pool_recycle_seconds: int = Field(default=1800, ge=0, alias="DB_POOL_RECYCLE_SECONDS")
+    database_use_pgbouncer: bool = Field(default=False, alias="DB_USE_PGBOUNCER")
+    database_pgbouncer_host: str = Field(default="tucano-cvm-pgbouncer", alias="DB_PGBOUNCER_HOST")
+    database_pgbouncer_port: int = Field(default=6432, ge=1, le=65535, alias="DB_PGBOUNCER_PORT")
+    database_pgbouncer_name: str = Field(default="cvm_api", alias="DB_PGBOUNCER_DATABASE_NAME")
+    database_sslmode: str = Field(default="", alias="DB_SSLMODE")
+    database_sslrootcert: str = Field(default="", alias="DB_SSLROOTCERT")
     redis_url: str = Field(default="redis://localhost:6389/0", alias="REDIS_URL")
     cvm_base_url: str = Field(default="https://dados.cvm.gov.br/dados", alias="CVM_BASE_URL")
     api_token: str = Field(
@@ -89,14 +95,38 @@ class Settings(BaseSettings):
         ge=1,
         alias="ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS_PER_CAMPAIGN",
     )
+    analise_materializacao_max_active_chunks: int = Field(
+        default=0,
+        ge=0,
+        alias="ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS",
+    )
+    analise_materializacao_worker_replicas: int = Field(
+        default=1,
+        ge=1,
+        alias="ANALISE_MATERIALIZACAO_WORKER_REPLICAS",
+    )
+    analise_materializacao_worker_concurrency: int = Field(
+        default=2,
+        ge=1,
+        alias="ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY",
+    )
     analise_materializacao_queue_name: str = Field(
         default="analise_materializacao",
         alias="ANALISE_MATERIALIZACAO_QUEUE_NAME",
     )
+    analise_materializacao_control_queue_name: str = Field(
+        default="analise_materializacao_control",
+        alias="ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME",
+    )
     analise_materializacao_dedup_window_seconds: int = Field(
-        default=0,
-        ge=0,
+        default=300,
+        ge=1,
         alias="ANALISE_MATERIALIZACAO_DEDUP_WINDOW_SECONDS",
+    )
+    analise_materializacao_queued_chunk_timeout_seconds: int = Field(
+        default=600,
+        ge=1,
+        alias="ANALISE_MATERIALIZACAO_QUEUED_CHUNK_TIMEOUT_SECONDS",
     )
     analise_materializacao_gate_enabled: bool = Field(
         default=True,
@@ -154,6 +184,9 @@ class Settings(BaseSettings):
         default=True,
         alias="ANALISE_FUNDAMENTALISTA_SNAPSHOT_ENABLED",
     )
+    analise_matriz_projection_write_enabled: bool = Field(default=False, alias="ANALISE_MATRIZ_PROJECTION_WRITE_ENABLED")
+    analise_matriz_projection_read_enabled: bool = Field(default=False, alias="ANALISE_MATRIZ_PROJECTION_READ_ENABLED")
+    analise_matriz_projection_cvm_codes: str = Field(default="", alias="ANALISE_MATRIZ_PROJECTION_CVM_CODES")
     analise_fundamentalista_prewarm_enabled: bool = Field(
         default=True,
         alias="ANALISE_FUNDAMENTALISTA_PREWARM_ENABLED",
@@ -249,6 +282,7 @@ class Settings(BaseSettings):
     )
     ingestion_queue_name: str = Field(default="ingestion", alias="INGESTION_QUEUE_NAME")
     ingestion_control_queue_name: str = Field(default="ingestion_control", alias="INGESTION_CONTROL_QUEUE_NAME")
+    updates_queue_name: str = Field(default="updates", alias="UPDATES_QUEUE_NAME")
     ingestion_monitor_snapshot_cache_ttl_seconds: int = Field(
         default=0,
         ge=0,
@@ -292,6 +326,23 @@ class Settings(BaseSettings):
         default=False,
         alias="INGESTION_MEMBER_PAYLOAD_DB_FALLBACK_ENABLED",
     )
+    ingestion_history_storage_backend: Literal["local", "s3"] = Field(
+        default="local",
+        alias="INGESTION_HISTORY_STORAGE_BACKEND",
+    )
+    ingestion_history_enabled_sources: str = Field(
+        default="cadastro,isin,dfp,itr,fre,fca,ipe,vlmo,cgvn,fii",
+        alias="INGESTION_HISTORY_ENABLED_SOURCES",
+    )
+    ingestion_history_storage_prefix: str = Field(
+        default="ingestion-history/",
+        alias="INGESTION_HISTORY_STORAGE_PREFIX",
+    )
+    ingestion_history_s3_endpoint_url: str = Field(default="", alias="INGESTION_HISTORY_S3_ENDPOINT_URL")
+    ingestion_history_s3_bucket: str = Field(default="", alias="INGESTION_HISTORY_S3_BUCKET")
+    ingestion_history_s3_region: str = Field(default="auto", alias="INGESTION_HISTORY_S3_REGION")
+    ingestion_history_s3_access_key_id: str = Field(default="", alias="INGESTION_HISTORY_S3_ACCESS_KEY_ID")
+    ingestion_history_s3_secret_access_key: str = Field(default="", alias="INGESTION_HISTORY_S3_SECRET_ACCESS_KEY")
     storage_dir: str = Field(default="data/storage", alias="STORAGE_DIR")
     updates_service_enabled: bool = Field(default=True, alias="UPDATES_SERVICE_ENABLED")
     auto_trigger_updates: bool = Field(default=False, alias="AUTO_TRIGGER_UPDATES")
@@ -305,6 +356,14 @@ class Settings(BaseSettings):
     temp_dir: str = Field(default="data/temp_updates", alias="TEMP_DIR")
     public_companies_cvm: str = Field(default="", alias="PUBLIC_COMPANIES_CVM")
     public_cache_ttl_seconds: int = Field(default=86400, alias="PUBLIC_CACHE_TTL_SECONDS")
+
+    @property
+    def ingestion_history_enabled_source_set(self) -> frozenset[str]:
+        return frozenset(
+            source.strip().lower()
+            for source in self.ingestion_history_enabled_sources.split(",")
+            if source.strip()
+        )
 
     @property
     def public_companies_list(self) -> list[int]:

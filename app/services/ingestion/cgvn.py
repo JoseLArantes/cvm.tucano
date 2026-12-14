@@ -73,6 +73,31 @@ from app.services.sincronizacao_fre import _agora, _equivalente, _registrar_quar
 
 _BATCH_COMMIT_LINHAS = 5000
 _PROMOTE_CHUNK_SIZE = 1000
+_HISTORY_BATCH_SIZE = 1000
+_HISTORY_METADATA_FIELDS = {
+    "linha_origem", "linha", "arquivo_origem", "hash_origem", "hash_sem_mercado", "row_fingerprint",
+    "ano_origem", "companhia_id",
+}
+
+
+def _cgvn_history_values(row: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
+
+
+def _cgvn_document_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    return {"id_documento": row.get("id_documento"), "versao": row.get("versao")}
+
+
+def _cgvn_practice_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "cnpj_companhia": row.get("cnpj_companhia"),
+        "data_referencia": row.get("data_referencia"),
+        "id_documento": row.get("id_documento"),
+        "versao": row.get("versao"),
+        "id_item": row.get("id_item"),
+    }
+
+
 _PROMOTED_ROW_KINDS = {"cgvn_documento", "cgvn_pratica"}
 _ARQUIVO_PRINCIPAL = "cgvn_cia_aberta_{ano}.csv"
 _ARQUIVO_PRATICAS = "cgvn_cia_aberta_praticas_{ano}.csv"
@@ -650,6 +675,8 @@ def _process_cgvn_member(
     rows: list[IngestionRow] | None = None,
     chunk_size: int | None = None,
 ) -> None:
+    from app.services.ingestion.history import HistoryWriter
+
     current_row_kinds_by_model: dict[type[Any], set[str]] = {
         CgvnDocumento: {"cgvn_documento"},
         CgvnPratica: {"cgvn_pratica"},
@@ -666,6 +693,9 @@ def _process_cgvn_member(
         contadores["rejeitados"] += member.row_count
         return
 
+    history_writers: dict[str, Any] = {}
+    history_batches: dict[str, list[dict[str, Any]]] = {}
+    rejected_before = contadores["rejeitados"]
     for chunk_rows in chain([first_rows], chunks):
         linhas_promovidas: list[tuple[IngestionRow, dict[str, Any]]] = []
         for row in chunk_rows:
@@ -702,6 +732,29 @@ def _process_cgvn_member(
                 )
                 contadores["rejeitados"] += 1
                 continue
+
+            writer = history_writers.get(row_kind)
+            if writer is None:
+                history_key_fn = {
+                    "cgvn_documento": _cgvn_document_history_key,
+                    "cgvn_pratica": _cgvn_practice_history_key,
+                }.get(row_kind)
+                writer = HistoryWriter(
+                    db,
+                    run=run,
+                    member_name=member.member_name,
+                    source_sha256=member.member_sha256,
+                    contract_version="cgvn-normalized-v1",
+                    row_kind=row_kind,
+                    natural_key_fn=history_key_fn,
+                )
+                history_writers[row_kind] = writer
+                history_batches[row_kind] = []
+            history_batch = history_batches[row_kind]
+            history_batch.append(_cgvn_history_values(dados))
+            if len(history_batch) >= _HISTORY_BATCH_SIZE:
+                writer.write_rows(history_batch)
+                history_batch.clear()
 
             natural_key = build_natural_key(row_kind, dados)
             duplicate_result = classify_duplicate(
@@ -813,6 +866,13 @@ def _process_cgvn_member(
             ano_origem=ano,
             row_kinds=row_kinds,
         )
+    complete = contadores["rejeitados"] == rejected_before
+    for row_kind, writer in history_writers.items():
+        pending = history_batches[row_kind]
+        if pending:
+            writer.write_rows(pending)
+        writer.finalize(complete=complete, coverage_message=None if complete else "linhas_rejeitadas")
+        writer.close()
 
 
 def sincronizar_cgvn(
@@ -845,6 +905,16 @@ def sincronizar_cgvn(
     )
     db.commit()
     db.refresh(run)
+    row_kind_map, _, required_members, optional_members = map_cgvn_members(ano)
+    from app.services.ingestion.history import has_complete_member_history
+
+    history_baseline_complete = has_complete_member_history(
+        db,
+        tipo_fonte="cgvn",
+        ano=ano,
+        member_names=required_members,
+        row_kind="raw_csv",
+    )
 
     try:
         remote_probe = (
@@ -853,7 +923,7 @@ def sincronizar_cgvn(
             else probe_remote_source(db, run=run, tipo_fonte="cgvn", ano=ano, source_url=url)
         )
         update_run_state(run, phase="acquire", remote_probe=remote_probe)
-        if remote_probe.get("decision") == "unchanged" and not force_reimport:
+        if remote_probe.get("decision") == "unchanged" and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -900,7 +970,7 @@ def sincronizar_cgvn(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        if anterior is not None and not force_reimport:
+        if anterior is not None and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -923,7 +993,6 @@ def sincronizar_cgvn(
             db.commit()
             return {"execucao_id": str(execucao.id), "status": "sem_alteracao"}
 
-        row_kind_map, _, required_members, optional_members = map_cgvn_members(ano)
         staged_names = {member_name for member_name, _ in iter_zip_csv_members(payload)}
         faltando = sorted(required_members - staged_names)
         if faltando:
@@ -970,9 +1039,26 @@ def sincronizar_cgvn(
             for indice, dataset in enumerate(listar_datasets("cgvn"), start=1)
         }
 
+        from app.services.ingestion.history import has_complete_member_history, record_raw_csv_history
+
         for member_name, member_payload in sorted(
             iter_zip_csv_members(payload), key=lambda item: (member_order.get(item[0], 999), item[0])
         ):
+            record_raw_csv_history(
+                db,
+                run=run,
+                member_name=member_name,
+                payload=member_payload,
+                source_sha256=hashlib.sha256(member_payload).hexdigest(),
+                logical_file=arquivo_zip,
+            )
+            normalized_history_ready = has_complete_member_history(
+                db,
+                tipo_fonte="cgvn",
+                ano=ano,
+                member_names=(member_name,),
+                row_kind=row_kind_map.get(member_name),
+            )
             if member_has_successful_match(
                 db,
                 tipo_fonte="cgvn",
@@ -980,7 +1066,7 @@ def sincronizar_cgvn(
                 member_name=member_name,
                 member_sha256=hashlib.sha256(member_payload).hexdigest(),
                 current_run_id=run.id,
-            ):
+            ) and normalized_history_ready:
                 membros_inalterados += 1
                 lifecycle = capture_member_lifecycle_snapshot(
                     db,

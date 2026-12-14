@@ -1,11 +1,15 @@
 import csv
+import hashlib
 import tempfile
+import tracemalloc
+from pathlib import Path
 
 import pytest
 
 from app.core.config import get_settings
 from app.services.ingestion.normalized_artifacts import (
     NormalizedArtifactWriter,
+    _sha256_file,
     iter_normalized_artifact_rows,
 )
 
@@ -88,3 +92,23 @@ def test_iter_normalized_artifact_rows_reads_typed_csv(monkeypatch: pytest.Monke
                 "row_kind": "itr_demonstracao",
             }
         ]
+
+
+def test_artifact_sha256_reads_large_file_in_bounded_chunks(tmp_path: Path) -> None:
+    artifact = tmp_path / "large.typed.csv"
+    chunk = b"x" * (256 * 1024)
+    expected = hashlib.sha256()
+    with artifact.open("wb") as handle:
+        for _ in range(64):
+            handle.write(chunk)
+            expected.update(chunk)
+
+    tracemalloc.start()
+    try:
+        checksum = _sha256_file(artifact)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert checksum == expected.hexdigest()
+    assert peak_bytes < artifact.stat().st_size // 2

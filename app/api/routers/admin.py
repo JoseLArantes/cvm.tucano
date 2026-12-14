@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Path, Query
@@ -64,6 +64,16 @@ from app.schemas.admin import (
     IngestionDispatchResponse,
     IngestionFailureAcknowledgement,
     IngestionFailureAcknowledgementRequest,
+    IngestionHistoryChangePage,
+    IngestionHistoryChangeResource,
+    IngestionHistoryChangeSummary,
+    IngestionHistoryPackageChangePage,
+    IngestionHistoryPackagePage,
+    IngestionHistoryPackageVersion,
+    IngestionHistoryRecordPage,
+    IngestionHistoryReference,
+    IngestionHistoryResourcePage,
+    IngestionHistoryVersion,
     IngestionLogicalFileDetalhe,
     IngestionLogicalFileListResponse,
     IngestionLogicalMemberListResponse,
@@ -161,6 +171,7 @@ from app.worker.tasks import (
     sincronizar_cgvn_task,
     sincronizar_dfp_task,
     sincronizar_fca_task,
+    sincronizar_fii_task,
     sincronizar_fre_task,
     sincronizar_ipe_task,
     sincronizar_itr_task,
@@ -1027,6 +1038,7 @@ def _serialize_run_resumo(
     *,
     operational: dict[str, Any] | None = None,
     snapshots: dict[str, Any] | None = None,
+    history_references: list[dict[str, Any]] | None = None,
 ) -> IngestionRunResumo:
     resolved_operational = operational if operational is not None else _build_run_operational_fields(db, run)
     if snapshots is not None:
@@ -1037,6 +1049,10 @@ def _serialize_run_resumo(
         artifact_snapshot = build_artifact_snapshot_response(db, run_id=run.id)
         member_snapshot_summary = build_member_snapshot_summary(db, run_id=run.id)
         delivery_snapshot_summary = build_delivery_snapshot_summary(db, run_id=run.id)
+    if history_references is None:
+        from app.services.ingestion.history_package_api import list_history_references_for_runs
+
+        history_references = list_history_references_for_runs(db, [str(run.id)]).get(str(run.id), [])
     return IngestionRunResumo(
         **{
             "id": str(run.id),
@@ -1051,6 +1067,7 @@ def _serialize_run_resumo(
             "artifact_snapshot": artifact_snapshot,
             "member_snapshot_summary": member_snapshot_summary,
             "delivery_snapshot_summary": delivery_snapshot_summary,
+            "history_references": [IngestionHistoryReference(**item) for item in history_references],
             "reconcile_summary": _reconcile_summary_from_run(run),
             "rows_reconciled_deleted": (run.quality_summary or {}).get("reconciled_deleted"),
             "lifecycle_decision": _lifecycle_decision_from_run(run),
@@ -1099,6 +1116,7 @@ def _count_ingestion_tasks(tasks_by_worker: dict[str, Any] | None) -> int:
         "app.worker.tasks.sincronizar_ipe_task",
         "app.worker.tasks.sincronizar_vlmo_task",
         "app.worker.tasks.sincronizar_cgvn_task",
+        "app.worker.tasks.sincronizar_fii_task",
         "app.worker.tasks.pre_processar_sincronizacao_task",
         "app.worker.tasks.ingerir_sincronizacao_task",
     }
@@ -1292,7 +1310,7 @@ def _agora() -> datetime:
     return datetime.now(UTC)
 
 
-_DISPATCHABLE_SOURCES = {"cadastro", "dfp", "itr", "fre", "fca", "ipe", "vlmo", "cgvn"}
+_DISPATCHABLE_SOURCES = {"cadastro", "dfp", "itr", "fre", "fca", "ipe", "vlmo", "cgvn", "fii"}
 _ANNUAL_DISPATCH_SOURCES = _DISPATCHABLE_SOURCES - {"cadastro"}
 _WORK_ITEM_PREVIEW_LIMIT = 50
 
@@ -1708,7 +1726,7 @@ def _agendar_por_arquivo(
 
     tipo_fonte = None
     arquivo_canonico = None
-    for src in ("dfp", "itr", "fre", "fca", "ipe", "vlmo", "cgvn"):
+    for src in ("dfp", "itr", "fre", "fca", "ipe", "vlmo", "cgvn", "fii"):
         arquivo_resolvido = _resolver_arquivo_suportado_por_fonte(src, arquivo_informado, ano_efetivo)
         if arquivo_resolvido is not None:
             tipo_fonte = src
@@ -1732,6 +1750,7 @@ def _agendar_por_arquivo(
             "ipe": sincronizar_ipe_task,
             "vlmo": sincronizar_vlmo_task,
             "cgvn": sincronizar_cgvn_task,
+            "fii": sincronizar_fii_task,
         }
         task_func = task_mapper[tipo_fonte]
         task_id = _agendar_task_sincronizacao(
@@ -2030,6 +2049,37 @@ def disparar_sincronizacao_vlmo(
 
 
 @router.post(
+    "/sincronizacoes/fii/{ano}",
+    response_model=RespostaAgendamentoSincronizacao,
+    summary="Disparar sincronizacao de Informes Mensais de FII",
+    description=(
+        "Agenda o ZIP anual da CVM de Informes Mensais Estruturados de FIIs na fila persistida de ingestao. "
+        "Os tres CSVs obrigatorios sao validados e publicados como uma unidade. A fonte nao depende do cadastro "
+        "de companhias abertas. `force_reimport=true` ignora a deduplicacao pelo SHA do ZIP."
+    ),
+    responses=_RESPOSTA_TOKEN_INVALIDO,
+    operation_id="dispararSincronizacaoFiiAdmin",
+)
+def disparar_sincronizacao_fii(
+    ano: Annotated[int, Path(ge=2016, description="Ano do pacote anual de Informes Mensais de FII.", examples=[2026])],
+    _: Annotated[None, Depends(validar_token_api)],
+    db: DbSession,
+    force_reimport: Annotated[
+        bool, Query(description="Reprocessa mesmo quando o SHA do ZIP ja foi publicado.", examples=[False])
+    ] = False,
+) -> dict[str, str]:
+    task_id = _agendar_task_sincronizacao(
+        db,
+        task=sincronizar_fii_task,
+        tipo_fonte="fii",
+        ano=ano,
+        args=(ano,),
+        kwargs={"force_reimport": force_reimport},
+    )
+    return {"id_tarefa": task_id, "status": "agendada", "lote_id": _lote_id_por_task(db, task_id)}
+
+
+@router.post(
     "/sincronizacoes/cgvn/{ano}",
     response_model=RespostaAgendamentoSincronizacao,
     summary="Disparar Sincronizacao CGVN",
@@ -2092,6 +2142,7 @@ def disparar_sincronizacao_tudo(
         "ipe": sincronizar_ipe_task,
         "vlmo": sincronizar_vlmo_task,
         "cgvn": sincronizar_cgvn_task,
+        "fii": sincronizar_fii_task,
     }
     batch = criar_lote(db, source="admin_annual", metadata={"ano": ano, "force_reimport": force_reimport})
 
@@ -2177,7 +2228,7 @@ def pre_processar_fonte_anual_route(
     ] = False,
 ) -> dict[str, str]:
     fonte_lower = tipo_fonte.lower().strip()
-    if fonte_lower not in ("dfp", "itr", "fre", "fca", "ipe", "vlmo", "cgvn"):
+    if fonte_lower not in ("dfp", "itr", "fre", "fca", "ipe", "vlmo", "cgvn", "fii"):
         raise HTTPException(status_code=422, detail=f"Fonte '{tipo_fonte}' nao suportada ou nao necessita de ano.")
     
     task_id = novo_task_id()
@@ -3013,6 +3064,7 @@ def replay_sincronizacao(
             "ipe": sincronizar_ipe_task,
             "vlmo": sincronizar_vlmo_task,
             "cgvn": sincronizar_cgvn_task,
+            "fii": sincronizar_fii_task,
         }
         task_func = task_mapper.get(execucao.tipo_fonte)
         if task_func is None:
@@ -3204,6 +3256,569 @@ def listar_alteracoes(
     )
 
 
+def _history_key_filter(value: str | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=422, detail="key deve ser um objeto JSON valido.") from exc
+    if not isinstance(parsed, dict) or not parsed:
+        raise HTTPException(status_code=422, detail="key deve ser um objeto JSON nao vazio.")
+    return parsed
+
+
+def _raise_history_http_error(exc: Exception) -> NoReturn:
+    code = str(exc)
+    if "checksum" in code.lower() or isinstance(exc, json.JSONDecodeError):
+        raise HTTPException(status_code=503, detail="artifact_historico_invalido") from exc
+    if isinstance(exc, (OSError, EOFError)):
+        raise HTTPException(status_code=503, detail="artifact_store_indisponivel") from exc
+    if code in {
+        "base_historica_ausente",
+        "versoes_incompativeis",
+        "contratos_de_comparacao_incompativeis",
+        "estrategias_de_identidade_incompativeis",
+        "cobertura_historica_incompleta",
+    }:
+        raise HTTPException(status_code=409, detail=code) from exc
+    if code == "versao_base_nao_encontrada":
+        raise HTTPException(status_code=404, detail=code) from exc
+    if code in {
+        "cursor_historico_invalido",
+        "file_id_invalido",
+        "run_id_invalido",
+        "member_name_invalido",
+        "change_type_invalido",
+        "tipo_de_alteracao_invalido",
+        "versao_pacote_invalida",
+        "row_kind_obrigatorio",
+        "member_name_obrigatorio",
+        "member_name_nao_encontrado_no_pacote",
+    }:
+        raise HTTPException(status_code=422, detail=code) from exc
+    if code == "versao_pacote_nao_encontrada":
+        raise HTTPException(status_code=404, detail=code) from exc
+    raise HTTPException(status_code=422, detail="parametro_historico_invalido") from exc
+
+
+@router.get(
+    "/historico/pacotes",
+    response_model=IngestionHistoryPackagePage,
+    summary="Listar manifestos historicos de pacotes ingeridos",
+    description=(
+        "Lista publicacoes de pacotes com hashes, cobertura e contagens do inventario. Consulte o detalhe para ver "
+        "cada membro e suas versoes historicas de todas as projecoes/row_kinds capturadas. Os totais de mudanca estrutural sao "
+        "gravados no manifesto adjacente; `inventory_included` informa se a listagem carregou os nomes. A consulta "
+        "nao abre os artefatos de dados. O cursor e opaco e vinculado "
+        "aos filtros `file_id`, `run_id` e `sha256`."
+    ),
+    responses={**_RESPOSTA_TOKEN_INVALIDO, 422: {"description": "Filtro ou cursor invalido."}},
+    operation_id="listarPacotesHistoricosIngestionAdmin",
+)
+def listar_pacotes_historicos_ingestion(
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    file_id: Annotated[str | None, Query(description="ID estavel do arquivo logico, por exemplo `dfp:2024:dfp_cia_aberta_2024.zip`.")] = None,
+    run_id: Annotated[UUID | None, Query(description="UUID da IngestionRun que observou o pacote.")] = None,
+    sha256: Annotated[str | None, Query(pattern="^[0-9a-fA-F]{64}$", description="SHA-256 hexadecimal do pacote.")] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco da pagina anterior.")] = None,
+    limit: Annotated[int, Query(ge=1, le=200, description="Quantidade maxima de pacotes por pagina.")] = 100,
+) -> IngestionHistoryPackagePage:
+    from app.services.ingestion.history_package_api import list_history_packages
+
+    try:
+        result = list_history_packages(
+            db,
+            file_id=file_id,
+            run_id=None if run_id is None else str(run_id),
+            sha256=None if sha256 is None else sha256.lower(),
+            cursor=cursor,
+            limit=limit,
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    return IngestionHistoryPackagePage(
+        items=[IngestionHistoryPackageVersion(**item) for item in result["items"]],
+        next_cursor=result["next_cursor"],
+        total=result["total"],
+    )
+
+
+@router.get(
+    "/historico/pacotes/{package_version_id}",
+    response_model=IngestionHistoryPackageVersion,
+    summary="Detalhar manifesto de um pacote historico",
+    description=(
+        "Retorna origem, run/execucao, SHA-256, contrato, cobertura, base comparavel, contagens e inventario "
+        "dos membros do pacote. Cada membro aponta para uma ou mais versoes historicas de row_kind. O manifesto "
+        "nao expoe caminhos locais nem chaves internas do Artifact Store."
+    ),
+    responses={**_RESPOSTA_TOKEN_INVALIDO, 404: {"description": "Manifesto de pacote nao encontrado."}},
+    operation_id="detalharPacoteHistoricoIngestionAdmin",
+)
+def detalhar_pacote_historico_ingestion(
+    package_version_id: Annotated[UUID, Path(description="UUID imutavel do manifesto do pacote.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+) -> IngestionHistoryPackageVersion:
+    from app.services.ingestion.history_package_api import get_history_package
+
+    package = get_history_package(db, str(package_version_id))
+    if package is None:
+        raise HTTPException(status_code=404, detail="versao_pacote_nao_encontrada")
+    return IngestionHistoryPackageVersion(**package)
+
+
+@router.get(
+    "/historico/pacotes/{package_version_id}/alteracoes",
+    response_model=IngestionHistoryPackageChangePage,
+    summary="Comparar estruturalmente dois manifestos de pacote",
+    description=(
+        "Sem `member_name`, compara os membros inventariados, seus hashes, cabecalhos, estados e referencias de "
+        "row_kind. Retiradas so sao inferidas com cobertura completa em ambos os pacotes. `base_version_id` deve "
+        "identificar um manifesto ancestral do mesmo escopo e contrato. O cursor e vinculado a alvo, base e filtros. "
+        "Para comparar valores de um membro, use os IDs de `history_version_ids` e os endpoints de versao historica."
+    ),
+    responses={
+        **_RESPOSTA_TOKEN_INVALIDO,
+        404: {"description": "Manifesto alvo ou base inexistente."},
+        409: {"description": "Base ausente/incompativel ou cobertura insuficiente para inferir retiradas."},
+        422: {"description": "Filtro ou cursor invalido."},
+        503: {"description": "Erro de armazenamento: `detail=artifact_store_indisponivel` para falha temporaria ou `artifact_historico_invalido` para manifesto/camada ausente, corrompido ou com checksum invalido."},
+    },
+    operation_id="listarAlteracoesEstruturaisPacoteHistoricoIngestionAdmin",
+)
+def listar_alteracoes_pacote_historico_ingestion(
+    package_version_id: Annotated[UUID, Path(description="UUID do manifesto do pacote alvo.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    base_version_id: Annotated[UUID | None, Query(description="UUID de manifesto ancestral para comparacao.")] = None,
+    member_name: Annotated[str | None, Query(description="Restringir a um nome relativo do membro.")] = None,
+    change_type: Annotated[str | None, Query(pattern="^(added|removed|updated)$")] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco; preserve os mesmos filtros.")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> IngestionHistoryPackageChangePage:
+    from app.services.ingestion.history_package_api import iter_history_package_changes
+
+    try:
+        result = iter_history_package_changes(
+            db,
+            str(package_version_id),
+            base_package_id=None if base_version_id is None else str(base_version_id),
+            member_name=member_name,
+            change_type=change_type,
+            cursor=cursor,
+            limit=limit,
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    return IngestionHistoryPackageChangePage(**result)
+
+
+def _history_version_response(version: dict[str, Any]) -> IngestionHistoryVersion:
+    counts = version.get("counts") or {}
+    return IngestionHistoryVersion(
+        resource_type="member",
+        id=version["id"],
+        file_id=version["file_id"],
+        tipo_fonte=version["tipo_fonte"],
+        ano=version.get("ano"),
+        dataset=version.get("dataset"),
+        row_kind=version.get("row_kind"),
+        member_name=version["member_name"],
+        run_id=version.get("run_id"),
+        execucao_sincronizacao_id=version.get("execucao_sincronizacao_id"),
+        sha256=version["sha256"],
+        contrato_version=version.get("contract_version", version.get("contrato_version", "unknown")),
+        identity_strategy=version.get("identity_strategy", "content_hash_multiset"),
+        captured_at=version["captured_at"],
+        base_version_id=(
+            None
+            if version.get("is_base_snapshot")
+            else version.get("parent_version_id", version.get("base_version_id"))
+        ),
+        coverage=version["coverage"],
+        total_records=version.get("total_records", counts.get("records")),
+        change_summary=(
+            {}
+            if version.get("is_base_snapshot")
+            else version.get(
+                "change_summary",
+                {
+                    "added": counts.get("inserted", 0),
+                    "removed": counts.get("removed", 0),
+                    "updated": counts.get("updated", 0),
+                    "unchanged": counts.get("unchanged", 0),
+                },
+            )
+        ),
+        status=version.get("status", "published"),
+        is_base_snapshot=version.get("is_base_snapshot", False),
+    )
+
+
+def _resolve_history_resource_member(
+    db: Session,
+    *,
+    resource_id: str,
+    resource: dict[str, Any] | None,
+    member_name: str | None,
+    row_kind: str | None,
+) -> tuple[str, dict[str, Any], bool]:
+    """Resolve a package manifest to one captured member projection when needed."""
+    if resource is None:
+        raise HTTPException(status_code=404, detail="Versao historica nao encontrada.")
+    if resource.get("resource_type") == "package":
+        if not member_name:
+            raise HTTPException(status_code=422, detail="member_name_obrigatorio")
+        from app.services.ingestion.history_package_api import resolve_package_member_version
+
+        try:
+            member = resolve_package_member_version(
+                db,
+                package_id=resource_id,
+                member_name=member_name,
+                row_kind=row_kind,
+            )
+        except ValueError as exc:
+            _raise_history_http_error(exc)
+        return member["id"], member, True
+
+    if member_name is not None and member_name != resource["member_name"]:
+        raise HTTPException(status_code=422, detail="member_name nao pertence a versao informada.")
+    if row_kind is not None and row_kind != resource.get("row_kind"):
+        raise HTTPException(status_code=422, detail="row_kind nao pertence a versao informada.")
+    return resource["id"], resource, False
+
+
+def _history_record_response(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "natural_key": item.get("natural_key", {}),
+        "values": item.get("values", {}),
+        "occurrences": item.get("occurrences", 1),
+        "source_line": item.get("source_line"),
+        "source_file": item.get("source_file"),
+        "source_sha256": item.get("source_sha256"),
+    }
+
+
+def _history_change_response(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        item = item.__dict__
+    fields = item.get("fields", item.get("changed_fields", {}))
+    if isinstance(fields, dict):
+        changed_fields = [
+            {"path": path, "previous": values.get("before"), "current": values.get("after")}
+            for path, values in sorted(fields.items())
+        ]
+    else:
+        changed_fields = fields
+    change_type = item.get("change_type")
+    return {
+        "change_type": "added" if change_type == "inserted" else change_type,
+        "natural_key": item.get("natural_key", {}),
+        "previous": item.get("before", item.get("previous")),
+        "current": item.get("after", item.get("current")),
+        "changed_fields": changed_fields,
+        "previous_occurrences": item.get("previous_occurrences"),
+        "current_occurrences": item.get("current_occurrences"),
+    }
+
+
+@router.get(
+    "/historico/versoes",
+    response_model=IngestionHistoryResourcePage,
+    summary="Listar versoes historicas de arquivos ingeridos",
+    description=(
+        "Lista versoes de dados efetivamente capturadas pelo pipeline. Filtre por `file_id`, `run_id` ou SHA-256. "
+        "O cursor e opaco e deve ser reutilizado com os mesmos filtros. Um mesmo SHA-256 pode identificar mais de "
+        "uma versao publicada. `items` combina manifestos de membro (`resource_type=member`) e pacote "
+        "(`resource_type=package`). Os membros incluem escopo, run, hash, contrato, linhagem, cobertura e contagens; "
+        "os pacotes incluem contagens e resumo estrutural. Consulte o detalhe para obter inventario e links "
+        "`history_version_ids` de cada projecao. `next_cursor` permite continuar "
+        "a listagem e `total` informa o total conhecido. O endpoint descreve versoes ingeridas, nao deteccoes do scanner."
+    ),
+    responses=_RESPOSTA_TOKEN_INVALIDO,
+    operation_id="listarVersoesHistoricasIngestionAdmin",
+)
+def listar_versoes_historicas_ingestion(
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    file_id: Annotated[str | None, Query(description="ID estavel do arquivo logico, por exemplo `itr:2024:itr_cia_aberta_2024.zip`.")] = None,
+    run_id: Annotated[UUID | None, Query(description="UUID da IngestionRun que publicou a versao.")] = None,
+    sha256: Annotated[str | None, Query(pattern="^[0-9a-fA-F]{64}$", description="SHA-256 hexadecimal do artefato capturado.")] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco da pagina anterior.")] = None,
+    limit: Annotated[int, Query(ge=1, le=200, description="Quantidade maxima de versoes por pagina.")] = 100,
+) -> IngestionHistoryResourcePage:
+    from app.services.ingestion.history_package_api import list_history_resources
+
+    try:
+        result = list_history_resources(
+            db,
+            file_id=file_id,
+            run_id=None if run_id is None else str(run_id),
+            sha256=None if sha256 is None else sha256.lower(),
+            cursor=cursor,
+            limit=limit,
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    items = [
+        IngestionHistoryPackageVersion(**item)
+        if item.get("resource_type") == "package"
+        else _history_version_response(item)
+        for item in result.get("items", [])
+    ]
+    return IngestionHistoryResourcePage(
+        items=items,
+        next_cursor=result.get("next_cursor"),
+        total=result.get("total"),
+    )
+
+
+@router.get(
+    "/historico/versoes/{version_id}",
+    response_model=IngestionHistoryVersion | IngestionHistoryPackageVersion,
+    summary="Detalhar uma versao historica",
+    description=(
+        "Retorna manifesto discriminado por `resource_type`: `member` para a projecao de um membro ou `package` "
+        "para o inventario do arquivo e seus membros. O manifesto de membro inclui fonte, arquivo logico, membro, "
+        "dataset e row_kind; "
+        "linhagem (`base_version_id`), hash, contrato de comparacao, estado, cobertura, contagem de registros e "
+        "resumo das mudancas em relacao a base adjacente quando conhecido. "
+        "O UUID identifica uma publicacao especifica, inclusive quando os bytes repetem um SHA anterior."
+    ),
+    responses={**_RESPOSTA_TOKEN_INVALIDO, 404: {"description": "Versao historica nao encontrada."}},
+    operation_id="detalharVersaoHistoricaIngestionAdmin",
+)
+def detalhar_versao_historica_ingestion(
+    version_id: Annotated[UUID, Path(description="UUID imutavel da versao historica.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+) -> IngestionHistoryVersion | IngestionHistoryPackageVersion:
+    from app.services.ingestion.history_package_api import get_history_resource
+
+    version = get_history_resource(db, str(version_id))
+    if version is None:
+        raise HTTPException(status_code=404, detail="Versao historica nao encontrada.")
+    if version.get("resource_type") == "package":
+        return IngestionHistoryPackageVersion(**version)
+    return _history_version_response(version)
+
+
+@router.get(
+    "/historico/versoes/{version_id}/registros",
+    response_model=IngestionHistoryRecordPage,
+    summary="Consultar registros normalizados de uma versao",
+    description=(
+        "Retorna os registros capturados para uma versao de membro ou para o membro escolhido de um manifesto de "
+        "pacote, normalizados ou brutos conforme `row_kind`. Ao consultar um pacote, `member_name` e obrigatorio; "
+        "informe `row_kind` quando esse membro tiver mais de uma projecao historica. Para uma versao de membro, "
+        "`member_name` e opcional e, quando informado, deve corresponder ao manifesto. "
+        "`key` deve ser um objeto JSON com a chave natural do dataset. "
+        "Cada item tem `natural_key`, `values` e `occurrences`. Em projecoes normalizadas, `values` exclui "
+        "metadados de origem e internos como `arquivo_origem`, `ano_origem`, `linha_origem`, `companhia_id`, "
+        "`hash_origem`, `normalized_hash`, `natural_key` e `row_kind`; esses campos nao participam da comparacao. "
+        "Em `raw_csv` e `raw_text`, os valores recebidos sao preservados. "
+        "Para continuar a paginacao, reutilize o cursor com a mesma versao, membro e filtros. "
+        "A resposta devolve `coverage`, `items`, `next_cursor` e `total` quando conhecido."
+    ),
+    responses={
+        **_RESPOSTA_TOKEN_INVALIDO,
+        404: {"description": "Versao historica nao encontrada."},
+        409: {"description": "Versao nao possui valores consultaveis para o escopo solicitado."},
+        422: {"description": "Filtro de chave, membro ou cursor invalido."},
+        503: {"description": "Erro de armazenamento: `detail=artifact_store_indisponivel` para falha temporaria ou `artifact_historico_invalido` para manifesto/camada ausente, corrompido ou com checksum invalido."},
+    },
+    operation_id="listarRegistrosVersaoHistoricaIngestionAdmin",
+)
+def listar_registros_versao_historica_ingestion(
+    version_id: Annotated[UUID, Path(description="UUID imutavel da versao historica.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    member_name: Annotated[str | None, Query(description="Nome do membro CSV; quando omitido, usa o membro do manifesto.")] = None,
+    row_kind: Annotated[str | None, Query(description="Seleciona a projecao do membro quando um pacote contem varias versoes.")] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco da pagina anterior.")] = None,
+    limit: Annotated[int, Query(ge=1, le=500, description="Quantidade maxima de registros por pagina.")] = 100,
+    key: Annotated[str | None, Query(description="Chave natural em JSON para buscar um registro especifico.")] = None,
+) -> IngestionHistoryRecordPage:
+    from app.services.ingestion.history import iter_history_records
+    from app.services.ingestion.history_package_api import get_history_resource
+
+    resource = get_history_resource(db, str(version_id))
+    history_version_id, version, package_resource = _resolve_history_resource_member(
+        db,
+        resource_id=str(version_id),
+        resource=resource,
+        member_name=member_name,
+        row_kind=row_kind,
+    )
+    resolved_member_name = version["member_name"]
+    try:
+        result = iter_history_records(
+            db,
+            history_version_id,
+            resolved_member_name,
+            cursor=cursor,
+            limit=limit,
+            key_filter=_history_key_filter(key),
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    result["items"] = [_history_record_response(item) for item in result.get("items", [])]
+    return IngestionHistoryRecordPage(
+        version_id=str(version_id),
+        history_version_id=history_version_id if package_resource else None,
+        member_name=resolved_member_name,
+        coverage=version["coverage"],
+        **result,
+    )
+
+
+@router.get(
+    "/historico/versoes/{version_id}/alteracoes",
+    response_model=IngestionHistoryChangeResource,
+    summary="Comparar duas versoes historicas",
+    description=(
+        "Compara a versao alvo com sua base completa comparavel anterior ou com `base_version_id`. Para um manifesto "
+        "de pacote, sem `member_name` compara a estrutura do inventario; com `member_name` compara os registros e, "
+        "quando necessario, seleciona `row_kind`. A rota `/historico/pacotes/{package_version_id}/alteracoes` oferece "
+        "a mesma comparacao estrutural diretamente. "
+        "Uma base indicada em `base_version_id` deve ser uma versao membro ancestral, ou um manifesto de pacote "
+        "ancestral quando o alvo for pacote, "
+        "que deve ser ancestral na linhagem da versao alvo e pertencer ao mesmo escopo e contrato. "
+        "Mudancas sao pareadas pela chave natural e pelos valores normalizados. Inclui inclusoes, retiradas e "
+        "alteracoes com `natural_key`, `previous`, `current` e `changed_fields`. O valor `added` filtra inclusoes; "
+        "`variants_changed` sinaliza multiplas variantes da mesma identidade e pode conter listas anteriores/atuais. "
+        "A linha CSV e proveniencia e nao define identidade. `summary` apresenta contagens somente quando conhecidas. "
+        "Para uma versao de membro, `member_name` e opcional e, quando informado, deve corresponder ao manifesto; "
+        "para um pacote, `member_name` e obrigatorio ao comparar registros. `key` e um objeto JSON com a chave natural. "
+        "Um resultado vazio significa que a comparacao valida nao encontrou mudancas."
+    ),
+    responses={
+        **_RESPOSTA_TOKEN_INVALIDO,
+        404: {"description": "Versao historica nao encontrada."},
+        409: {"description": "A versao nao tem base compativel ou cobertura suficiente para inferir a comparacao."},
+        422: {"description": "Versao base, membro, tipo de mudanca ou cursor invalido."},
+        503: {"description": "Erro de armazenamento: `detail=artifact_store_indisponivel` para falha temporaria ou `artifact_historico_invalido` para manifesto/camada ausente, corrompido ou com checksum invalido."},
+    },
+    operation_id="listarAlteracoesVersaoHistoricaIngestionAdmin",
+)
+def listar_alteracoes_versao_historica_ingestion(
+    version_id: Annotated[UUID, Path(description="UUID da versao alvo.")],
+    db: DbSession,
+    _: Annotated[None, Depends(validar_token_api)],
+    member_name: Annotated[str | None, Query(description="Nome do membro CSV; quando omitido, usa o membro do manifesto.")] = None,
+    row_kind: Annotated[str | None, Query(description="Seleciona a projecao do membro em um manifesto de pacote.")] = None,
+    base_version_id: Annotated[
+        UUID | None,
+        Query(description="UUID da versao base explicita; deve ser ancestral na linhagem da versao alvo."),
+    ] = None,
+    cursor: Annotated[str | None, Query(description="Cursor opaco; reutilize com a mesma versao, base e filtros.")] = None,
+    limit: Annotated[int, Query(ge=1, le=500, description="Quantidade maxima de alteracoes por pagina.")] = 100,
+    change_type: Annotated[str | None, Query(pattern="^(added|removed|updated|variants_changed)$", description="Filtrar por inclusao, retirada, alteracao ou variantes de uma mesma identidade.")] = None,
+    key: Annotated[str | None, Query(description="Chave natural em JSON para localizar um registro.")] = None,
+) -> IngestionHistoryChangePage | IngestionHistoryPackageChangePage:
+    from app.services.ingestion.history import iter_history_changes
+    from app.services.ingestion.history_package_api import (
+        get_history_package,
+        get_history_resource,
+        resolve_package_member_version,
+        validate_package_base_ancestor,
+    )
+
+    resource = get_history_resource(db, str(version_id))
+    if resource is not None and resource.get("resource_type") == "package" and member_name is None:
+        if row_kind is not None or key is not None or change_type == "variants_changed":
+            raise HTTPException(status_code=422, detail="filtro_de_registro_nao_aplicavel_a_comparacao_estrutural")
+        from app.services.ingestion.history_package_api import iter_history_package_changes
+
+        try:
+            package_changes = iter_history_package_changes(
+                db,
+                str(version_id),
+                base_package_id=None if base_version_id is None else str(base_version_id),
+                change_type=change_type,
+                cursor=cursor,
+                limit=limit,
+            )
+        except (ValueError, OSError, EOFError) as exc:
+            _raise_history_http_error(exc)
+        return IngestionHistoryPackageChangePage(**package_changes)
+    history_version_id, version, package_resource = _resolve_history_resource_member(
+        db,
+        resource_id=str(version_id),
+        resource=resource,
+        member_name=member_name,
+        row_kind=row_kind,
+    )
+    resolved_member_name = version["member_name"]
+    history_base_version_id = None if base_version_id is None else str(base_version_id)
+    base_is_package = False
+    if package_resource and base_version_id is not None:
+        package_base = get_history_package(db, str(base_version_id))
+        if package_base is not None:
+            try:
+                validate_package_base_ancestor(
+                    db,
+                    package_id=str(version_id),
+                    base_package_id=str(base_version_id),
+                )
+                base_member = resolve_package_member_version(
+                    db,
+                    package_id=str(base_version_id),
+                    member_name=resolved_member_name,
+                    row_kind=version.get("row_kind"),
+                )
+            except ValueError as exc:
+                _raise_history_http_error(exc)
+            history_base_version_id = base_member["id"]
+            base_is_package = True
+    service_change_type = "inserted" if change_type == "added" else change_type
+    try:
+        result = iter_history_changes(
+            db,
+            history_version_id,
+            resolved_member_name,
+            base_version_id=history_base_version_id,
+            cursor=cursor,
+            limit=limit,
+            change_type=service_change_type,
+            key_filter=_history_key_filter(key),
+        )
+    except (ValueError, OSError, EOFError) as exc:
+        _raise_history_http_error(exc)
+    result["items"] = [_history_change_response(item) for item in result.get("items", [])]
+    result = dict(result)
+    summary = result.pop("summary", None) or {}
+    if not summary and base_version_id is None and not version.get("is_base_snapshot"):
+        summary = version.get("counts", {})
+    if summary:
+        summary = {
+            "added": summary.get("added", summary.get("inserted", 0)),
+            "removed": summary.get("removed", 0),
+            "updated": summary.get("updated", 0),
+            "unchanged": summary.get("unchanged"),
+        }
+    effective_base_version_id = (
+        str(base_version_id)
+        if base_version_id is not None
+        else None if version.get("is_base_snapshot") else version.get("parent_version_id")
+    )
+    summary_model = IngestionHistoryChangeSummary(**summary) if summary else None
+    return IngestionHistoryChangePage(
+        version_id=str(version_id),
+        history_version_id=history_version_id if package_resource else None,
+        base_version_id=str(base_version_id) if base_is_package else effective_base_version_id,
+        history_base_version_id=history_base_version_id if base_is_package else None,
+        member_name=resolved_member_name,
+        coverage=version["coverage"],
+        summary=summary_model,
+        **result,
+    )
+
+
 @router.get(
     "/dashboard",
     response_model=DashboardExecucoesResposta,
@@ -3297,10 +3912,11 @@ def dashboard_execucoes(
         "Este e o endpoint principal para monitoramento operacional. "
         "Cada item consolida `status`, `phase`, `state`, `progress`, `liveness`, `blocking`, `cancellation`, `last_error`, "
         "`remote_probe`, `change_summary`, `quality_summary`, `artifact_snapshot`, `member_snapshot_summary`, "
-        "`delivery_snapshot_summary`, `reconcile_summary`, `lifecycle_decision` e `links`. "
+        "`delivery_snapshot_summary`, `history_references`, `reconcile_summary`, `lifecycle_decision` e `links`. "
         "Para progresso e cards, use `progress` e `quality_summary`. "
         "Em DFP/ITR financeiro, linhas validas seguem direct path artifact-backed; progresso deve ser lido por fases, "
         "`quality_summary` e snapshots de artifacts, nao por volume em `ingestion_rows`. "
+        "`history_references` aponta para os manifestos de pacote ou versoes de arquivos simples capturados pela run. "
         "Para explicar members reaproveitados ou reprocessados, use `member_snapshot_summary` e `lifecycle_decision`. "
         "Para diagnostico operacional, use `state`, `liveness`, `blocking`, `cancellation`, `last_error` e `next_action`."
         " Em ingestao de ZIP, `aguardando_ingestao` tambem indica espera normal pela vaga global de processamento de members; "
@@ -3372,6 +3988,9 @@ def listar_ingestion_runs(
         runs = filtered[offset : offset + tamanho_pagina]
 
     snapshots_by_run_id = bulk_build_snapshot_summaries(db, run_ids=[run.id for run in runs])
+    from app.services.ingestion.history_package_api import list_history_references_for_runs
+
+    history_by_run_id = list_history_references_for_runs(db, [str(run.id) for run in runs])
     return ListaIngestionRuns(
         dados=[
             _serialize_run_resumo(
@@ -3379,6 +3998,7 @@ def listar_ingestion_runs(
                 run,
                 operational=operational_by_run_id.get(run.id),
                 snapshots=snapshots_by_run_id.get(run.id),
+                history_references=history_by_run_id.get(str(run.id), []),
             )
             for run in runs
         ],
@@ -3472,7 +4092,8 @@ def listar_ingestion_run_phases(
     description=(
         "Retorna o inventario paginado de members associados a uma run. "
         "A resposta combina metadados de `ingestion_file_members`, snapshots de lifecycle do artefato, "
-        "contagem de deliveries capturadas e volume de quarentena por member. "
+        "contagem de deliveries capturadas, volume de quarentena e `history_references` com links para as projecoes "
+        "historicas do member e sua cobertura comprovada. "
         "Use este endpoint para tabelas operacionais de ZIPs anuais e para drill-down do reprocessamento seletivo por CSV."
     ),
     responses={**_RESPOSTA_TOKEN_INVALIDO, 404: {"description": "Run nao encontrado."}},
@@ -3546,6 +4167,11 @@ def listar_ingestion_run_members(
         .group_by(SourceDeliverySnapshot.ingestion_file_member_id)
     ).all()
     delivery_by_member_id = {member_id: int(total_delivery) for member_id, total_delivery in delivery_rows}
+    from app.services.ingestion.history_package_api import list_history_member_references_for_run
+
+    history_by_member_name = list_history_member_references_for_run(
+        db, str(run.id), [member.member_name for member in members]
+    )
 
     dados = []
     for member in members:
@@ -3581,6 +4207,10 @@ def listar_ingestion_run_members(
                 delivery_total=delivery_by_member_id.get(member.id, 0),
                 state=state,
                 links=links,
+                history_references=[
+                    IngestionHistoryReference(**item)
+                    for item in history_by_member_name.get(member.member_name, [])
+                ],
             )
         )
 
@@ -3597,7 +4227,8 @@ def listar_ingestion_run_members(
     description=(
         "Lista de forma paginada todos os arquivos membros como ancoras operacionais independentes.\n\n"
         "Permite busca textual no nome do membro (ex: `distribuicao_dividendos`, `auditor_responsavel`), "
-        "e filtros por `ano`, `fonte`, `status` e `obrigatorio`."
+        "e filtros por `ano`, `fonte`, `status` e `obrigatorio`. Cada item inclui `history_references` "
+        "para as projecoes historicas completas vigentes, com identificador e cobertura."
     ),
     responses=_RESPOSTA_TOKEN_INVALIDO,
     operation_id="listarArquivosMembrosAdmin",
@@ -3623,6 +4254,25 @@ def listar_arquivos_membros_endpoint(
         pagina=pagina,
         tamanho_pagina=tamanho_pagina,
     )
+    from app.services.ingestion.history_package_api import list_current_history_member_references
+
+    member_scopes: list[tuple[str, int | None, str, str]] = []
+    member_scope_by_id: dict[str, tuple[str, int | None, str, str]] = {}
+    for item in items:
+        if item.tipo_fonte is None:
+            continue
+        source, year, logical_file = parse_file_id(item.parent_file_id)
+        scope = (source, year, logical_file, item.member_name)
+        member_scopes.append(scope)
+        member_scope_by_id[item.member_id] = scope
+    history_by_member = list_current_history_member_references(db, member_scopes)
+    for item in items:
+        member_scope = member_scope_by_id.get(item.member_id)
+        item.history_references = (
+            [IngestionHistoryReference(**ref) for ref in history_by_member.get(member_scope, [])]
+            if member_scope is not None
+            else []
+        )
     total_paginas = max(1, (total + tamanho_pagina - 1) // tamanho_pagina)
     filtros = {
         k: v
@@ -3988,6 +4638,18 @@ def obter_timeline_member(
         scoped_file_id = build_file_id(tipo_fonte, ano, parent_arq)
 
     final_member_id = build_member_id(scoped_file_id, clean_member_name) if scoped_file_id else clean_member_name
+    from app.services.ingestion.history_package_api import list_current_history_member_references_for_scope
+
+    history_references: list[dict[str, Any]] = []
+    if tipo_fonte is not None:
+        logical_file = parse_file_id(scoped_file_id)[2] if scoped_file_id else None
+        history_references = list_current_history_member_references_for_scope(
+            db,
+            tipo_fonte=tipo_fonte,
+            ano=ano,
+            arquivo_logico=logical_file,
+            member_name=clean_member_name,
+        )
 
     return IngestionMemberTimelineResposta(
         member_id=final_member_id,
@@ -4000,6 +4662,7 @@ def obter_timeline_member(
         total_alteracoes_campo=total_alteracoes,
         execucoes=execucoes_items,
         snapshots=snapshots_items,
+        history_references=[IngestionHistoryReference(**item) for item in history_references],
         updates=updates_items,
         quarentena=quarentena_summary,
     )
@@ -4078,6 +4741,25 @@ async def listar_arquivos_logicos_endpoint(
             pagina=pagina,
             tamanho_pagina=tamanho_pagina,
         )
+        from app.services.ingestion.history_package_api import (
+            list_current_history_member_references_for_file,
+            list_current_history_package_references,
+        )
+
+        package_scopes = [parse_file_id(item.file_id) for item in items]
+        history_by_scope = list_current_history_package_references(db, package_scopes)
+        standalone_scopes = [
+            parse_file_id(item.file_id) for item in items if not item.is_container
+        ]
+        standalone_history_by_scope = list_current_history_member_references_for_file(db, standalone_scopes)
+        for item in items:
+            scope = parse_file_id(item.file_id)
+            references = history_by_scope.get(scope, [])
+            if not references and not item.is_container:
+                references = standalone_history_by_scope.get(scope, [])
+            item.history_references = [
+                IngestionHistoryReference(**ref) for ref in references
+            ]
         total_paginas = (total + tamanho_pagina - 1) // tamanho_pagina if total > 0 else 1
         filtros = {
             k: v
@@ -4130,7 +4812,8 @@ async def listar_arquivos_logicos_endpoint(
     summary="Linha do tempo de um membro delimitado pelo arquivo principal",
     description=(
         "Consulta de timeline de membro com delimitacao estrita pelo arquivo principal pai, "
-        "garantindo isolamento total de historicos para membros com nomes iguais em pacotes diferentes."
+        "garantindo isolamento total de historicos para membros com nomes iguais em pacotes diferentes. "
+        "A resposta inclui `history_references` para as projecoes de dados capturadas e a cobertura de cada uma."
     ),
     responses={**_RESPOSTA_TOKEN_INVALIDO, 404: {"description": "Membro nao encontrado no arquivo principal."}},
     operation_id="obterTimelineMembroNoArquivoAdmin",
@@ -4151,7 +4834,8 @@ def obter_timeline_membro_no_arquivo(
     summary="Detalhar arquivo membro delimitado pelo arquivo principal",
     description=(
         "Consulta de detalhamento e timeline de membro com delimitacao estrita pelo arquivo principal pai, "
-        "garantindo isolamento total de historicos para membros com nomes iguais em pacotes diferentes."
+        "garantindo isolamento total de historicos para membros com nomes iguais em pacotes diferentes. "
+        "A resposta inclui `history_references` para as projecoes de dados capturadas e a cobertura de cada uma."
     ),
     responses={**_RESPOSTA_TOKEN_INVALIDO, 404: {"description": "Membro nao encontrado no arquivo principal."}},
     operation_id="obterDetalheMembroNoArquivoAdmin",
@@ -4173,7 +4857,8 @@ def obter_detalhe_membro_no_arquivo(
         "Exibe o detalhe completo de um arquivo logico identificado por seu ID estavel "
         "(ex: `dfp:2022:dfp_cia_aberta_2022.zip` ou `cadastro:cad_cia_aberta.csv`). "
         "Apresenta versoes observadas, membros, auditoria de integridade com evidencias, "
-        "historico de tentativas e acoes operacionais permitidas com alvos exatos."
+        "historico de tentativas, acoes operacionais permitidas com alvos exatos e `history_references` para os "
+        "manifestos de pacote e projecoes atuais com sua cobertura comprovada."
     ),
     responses={**_RESPOSTA_TOKEN_INVALIDO, 404: {"description": "Arquivo logico nao encontrado."}},
     operation_id="obterArquivoLogicoIngestionAdmin",
@@ -4196,6 +4881,24 @@ def obter_arquivo_logico_endpoint(
             status_code=404,
             detail=f"Arquivo logico '{file_id}' nao encontrado no catalogo ou historico de execucoes.",
         )
+    from app.services.ingestion.history_package_api import (
+        list_current_history_member_references,
+        list_current_history_member_references_for_file,
+        list_current_history_package_references,
+    )
+
+    scope = parse_file_id(detalhe.file_id)
+    package_references = list_current_history_package_references(db, [scope]).get(scope, [])
+    if not package_references and not detalhe.is_container:
+        package_references = list_current_history_member_references_for_file(db, [scope]).get(scope, [])
+    detalhe.history_references = [IngestionHistoryReference(**ref) for ref in package_references]
+    member_scopes = [(*scope, member.member_name) for member in detalhe.membros]
+    history_by_member = list_current_history_member_references(db, member_scopes)
+    for member in detalhe.membros:
+        member_scope = (*scope, member.member_name)
+        member.history_references = [
+            IngestionHistoryReference(**ref) for ref in history_by_member.get(member_scope, [])
+        ]
     return detalhe
 
 
@@ -4493,7 +5196,7 @@ def despachar_ingestao(
     if conflicts:
         raise HTTPException(status_code=409, detail={"reason_code": "ACTIVE_EQUIVALENT_WORK", **conflicts[0]})
     work_items: list[dict[str, Any]] = []
-    tasks = {"cadastro": sincronizar_cadastro_companhias_task, "dfp": sincronizar_dfp_task, "itr": sincronizar_itr_task, "fre": sincronizar_fre_task, "fca": sincronizar_fca_task, "ipe": sincronizar_ipe_task, "vlmo": sincronizar_vlmo_task, "cgvn": sincronizar_cgvn_task}
+    tasks = {"cadastro": sincronizar_cadastro_companhias_task, "dfp": sincronizar_dfp_task, "itr": sincronizar_itr_task, "fre": sincronizar_fre_task, "fca": sincronizar_fca_task, "ipe": sincronizar_ipe_task, "vlmo": sincronizar_vlmo_task, "cgvn": sincronizar_cgvn_task, "fii": sincronizar_fii_task}
     staged: list[tuple[dict[str, Any], str, ExecucaoSincronizacao]] = []
     batch = criar_lote(
         db,

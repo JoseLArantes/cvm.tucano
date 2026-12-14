@@ -3,6 +3,28 @@
 {{- if and (gt (int .Values.ingestion.executionSlots) 0) (lt (int .Values.ingestion.executionSlots) $workerCapacity) -}}
 {{- $executionSlots = int .Values.ingestion.executionSlots -}}
 {{- end }}
+{{- $materializationCapacity := mul (int .Values.materializationWorker.replicaCount) (int .Values.materializationWorker.concurrency) -}}
+{{- $materializationWindow := $materializationCapacity -}}
+{{- if gt (int .Values.materializationWorker.maxActiveChunks) 0 -}}
+{{- $materializationWindow = int .Values.materializationWorker.maxActiveChunks -}}
+{{- end }}
+{{- if and .Values.pgbouncer.clientEnabled (not .Values.pgbouncer.enabled) -}}
+{{- fail "pgbouncer.clientEnabled requires pgbouncer.enabled" -}}
+{{- end }}
+{{- if and .Values.pgbouncer.enabled (not .Values.postgresTls.enabled) -}}
+{{- fail "pgbouncer.enabled requires postgresTls.enabled and a CA Secret" -}}
+{{- end }}
+{{- if and .Values.pgbouncer.enabled (not .Values.pgbouncer.authSecretName) -}}
+{{- fail "pgbouncer.enabled requires pgbouncer.authSecretName containing SCRAM userlist.txt" -}}
+{{- end }}
+{{- $historySources := .Values.env.INGESTION_HISTORY_ENABLED_SOURCES | default "" -}}
+{{- $historyBackend := .Values.env.INGESTION_HISTORY_STORAGE_BACKEND | default "local" -}}
+{{- if and (ne $historySources "") (eq $historyBackend "s3") (empty .Values.env.INGESTION_HISTORY_S3_BUCKET) -}}
+{{- fail "INGESTION_HISTORY_ENABLED_SOURCES requires INGESTION_HISTORY_S3_BUCKET when storage backend is s3" -}}
+{{- end }}
+{{- if and (ne $historySources "") (eq $historyBackend "local") (or (not .Values.persistence.enabled) (ne .Values.persistence.accessMode "ReadWriteMany")) -}}
+{{- fail "INGESTION_HISTORY_ENABLED_SOURCES with local storage requires persistence.enabled and a shared RWX volume" -}}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,8 +35,20 @@ data:
   INGESTION_EXECUTION_SLOTS: {{ $executionSlots | toString | quote }}
   INGESTION_WORKER_CONCURRENCY: {{ .Values.worker.concurrency | toString | quote }}
   INGESTION_CONTROL_WORKER_CONCURRENCY: {{ .Values.controlWorker.concurrency | toString | quote }}
-  {{ range $key, $value := .Values.env }}
-  {{ if and (ne $key "INGESTION_EXECUTION_SLOTS") (ne $key "INGESTION_WORKER_CONCURRENCY") (ne $key "INGESTION_CONTROL_WORKER_CONCURRENCY") }}
+  UPDATES_QUEUE_NAME: {{ .Values.updatesWorker.queueName | quote }}
+  ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS: {{ $materializationWindow | toString | quote }}
+  ANALISE_MATERIALIZACAO_WORKER_REPLICAS: {{ .Values.materializationWorker.replicaCount | toString | quote }}
+  ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY: {{ .Values.materializationWorker.concurrency | toString | quote }}
+  ANALISE_MATERIALIZACAO_CONTROL_WORKER_CONCURRENCY: {{ .Values.materializationControlWorker.concurrency | toString | quote }}
+  ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME: {{ .Values.materializationControlWorker.queueName | quote }}
+  DB_USE_PGBOUNCER: {{ .Values.pgbouncer.clientEnabled | toString | quote }}
+  DB_PGBOUNCER_HOST: {{ printf "%s-pgbouncer" (include "tucano-cvm.fullname" .) | quote }}
+  DB_PGBOUNCER_PORT: {{ .Values.pgbouncer.servicePort | toString | quote }}
+  DB_PGBOUNCER_DATABASE_NAME: "cvm_api"
+  DB_SSLMODE: {{ if .Values.postgresTls.enabled }}"verify-full"{{ else }}""{{ end }}
+  DB_SSLROOTCERT: {{ if .Values.postgresTls.enabled }}{{ .Values.postgresTls.caPath | quote }}{{ else }}""{{ end }}
+  {{- range $key, $value := .Values.env }}
+  {{- if not (has $key (list "INGESTION_EXECUTION_SLOTS" "INGESTION_WORKER_CONCURRENCY" "INGESTION_CONTROL_WORKER_CONCURRENCY" "ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS" "ANALISE_MATERIALIZACAO_WORKER_REPLICAS" "ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY" "ANALISE_MATERIALIZACAO_CONTROL_WORKER_CONCURRENCY" "ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME" "DB_USE_PGBOUNCER" "DB_PGBOUNCER_HOST" "DB_PGBOUNCER_PORT" "DB_PGBOUNCER_DATABASE_NAME" "DB_SSLMODE" "DB_SSLROOTCERT")) }}
   {{ $key }}: {{ $value | quote }}
-  {{ end }}
-  {{ end }}
+  {{- end }}
+  {{- end }}

@@ -8,9 +8,10 @@ import uuid
 import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -249,6 +250,8 @@ def _successful_ingested_years(db: Session, tipo_fonte: str) -> list[int]:
 def _scanner_scopes_for_source(db: Session, settings: Any, tipo_fonte: str) -> list[tuple[int | None, str | None]]:
     if tipo_fonte == "cadastro":
         return [(None, None)]
+    if tipo_fonte == "fii":
+        return []
     return [
         (year, get_source_url(settings, tipo_fonte, year))
         for year in _successful_ingested_years(db, tipo_fonte)
@@ -524,16 +527,41 @@ def get_scanner_status_snapshot(
     stale_after_hours: int,
     scanner_enabled: bool = True,
     schedule_enabled: bool = True,
+    configured_schedule_count: int | None = None,
+    next_schedule_at: datetime | None = None,
+    latest_schedule_execution_status: str | None = None,
 ) -> dict[str, Any]:
     latest = get_latest_scan_run(db)
     latest_scheduled = get_latest_scheduled_scan_run(db) if schedule_enabled else None
     if latest is None:
+        if not schedule_enabled:
+            schedule_status = "disabled"
+        elif latest_schedule_execution_status in {"queued", "running"}:
+            schedule_status = "running"
+        elif latest_schedule_execution_status in {"failed", "degraded"}:
+            schedule_status = "degraded"
+        elif latest_schedule_execution_status is not None:
+            schedule_status = "stale" if next_schedule_at is None or _aware_status(next_schedule_at) <= _agora() else "healthy"
+        else:
+            schedule_status = "never_run"
+        running = schedule_status == "running"
+        health_status = (
+            "disabled"
+            if not scanner_enabled
+            else "running"
+            if running
+            else schedule_status
+            if schedule_status in {"healthy", "degraded", "stale"}
+            else "never_run"
+        )
         return {
-            "status": "idle",
-            "health_status": "never_run" if scanner_enabled else "disabled",
+            "status": "running" if running else "idle",
+            "health_status": health_status,
             "scanner_enabled": scanner_enabled,
             "schedule_enabled": schedule_enabled,
-            "schedule_status": "never_run" if schedule_enabled else "disabled",
+            "schedule_status": schedule_status,
+            "configured_schedule_count": configured_schedule_count if configured_schedule_count is not None else int(schedule_enabled),
+            "next_schedule_at": next_schedule_at,
             "expected_interval_hours": 24,
             "stale_after_hours": stale_after_hours,
         }
@@ -563,6 +591,15 @@ def get_scanner_status_snapshot(
 
     if not schedule_enabled:
         schedule_status = "disabled"
+    elif latest_schedule_execution_status in {"queued", "running"}:
+        schedule_status = "running"
+    elif latest_schedule_execution_status in {"failed", "degraded"}:
+        schedule_status = "degraded"
+    elif latest_schedule_execution_status is not None and next_schedule_at is not None:
+        next_at = next_schedule_at if next_schedule_at.tzinfo else next_schedule_at.replace(tzinfo=UTC)
+        schedule_status = "stale" if next_at <= _agora() else "healthy"
+    elif latest_schedule_execution_status is not None and next_schedule_at is None:
+        schedule_status = "stale"
     elif latest_scheduled is None:
         schedule_status = "never_run"
     elif latest_scheduled.status in {"queued", "running"}:
@@ -594,6 +631,8 @@ def get_scanner_status_snapshot(
         "scanner_enabled": scanner_enabled,
         "schedule_enabled": schedule_enabled,
         "schedule_status": schedule_status,
+        "configured_schedule_count": configured_schedule_count if configured_schedule_count is not None else int(schedule_enabled),
+        "next_schedule_at": next_schedule_at,
         "last_run": reference_at,
         "last_scan_run_id": str(latest.id),
         "last_scan_status": latest.status,
@@ -618,18 +657,44 @@ def get_scanner_status_snapshot(
     }
 
 
+def _aware_status(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
 def run_scanner(
     db: Session,
     *,
     scan_run_id: uuid.UUID | None = None,
     trigger: str = "manual",
+    scopes: list[tuple[str, int | None, str | None]] | None = None,
+    force_analysis: bool = False,
 ) -> dict[str, Any]:
     settings = get_settings()
     detected_updates: list[PendingUpdate] = []
     scan_run = db.get(UpdateScanRun, scan_run_id) if scan_run_id is not None else create_scan_run(db, trigger=trigger)
     if scan_run is None:
         raise ValueError(f"UpdateScanRun not found: {scan_run_id}")
+    scan_run_identifier = scan_run.id
     trigger = str((scan_run.summary or {}).get("trigger") or trigger)
+    from app.models.worker_schedule import WorkerScheduleControl
+
+    control = db.get(WorkerScheduleControl, 1)
+    if control is not None:
+        claimed = cast(CursorResult[Any], db.execute(
+            update(WorkerScheduleControl)
+            .where(
+                WorkerScheduleControl.id == 1,
+                or_(
+                    WorkerScheduleControl.active_scan_run_id.is_(None),
+                    WorkerScheduleControl.active_scan_run_id == scan_run.id,
+                ),
+            )
+            .values(active_scan_run_id=scan_run_identifier, active_scan_since=_agora())
+        ))
+        if claimed.rowcount != 1:
+            db.rollback()
+            return {"status": "deferred", "scan_run_id": str(scan_run_identifier)}
+        db.commit()
     scan_run.status = "running"
     scan_run.started_at = _agora()
     db.commit()
@@ -640,8 +705,19 @@ def run_scanner(
         fontes = listar_fontes()
         for fonte_reg in fontes:
             tipo_fonte = fonte_reg.fonte
-            scopes = _scanner_scopes_for_source(db, settings, tipo_fonte)
-            if not scopes:
+            requested_source = scopes is None or any(source == tipo_fonte for source, _, _ in scopes)
+            if not requested_source:
+                continue
+            source_scopes = (
+                [
+                    (year, url)
+                    for source, year, url in scopes
+                    if source == tipo_fonte and (tipo_fonte == "cadastro" or year is not None)
+                ]
+                if scopes is not None
+                else _scanner_scopes_for_source(db, settings, tipo_fonte)
+            )
+            if not source_scopes:
                 sources_without_scope.append(tipo_fonte)
                 scan_items.append(
                     {
@@ -655,7 +731,7 @@ def run_scanner(
                 )
                 continue
 
-            for ano, url in scopes:
+            for ano, url in source_scopes:
                 last_run = get_last_successful_run(db, tipo_fonte, ano)
                 scan_item: dict[str, Any] = {
                     "fonte": tipo_fonte,
@@ -670,9 +746,14 @@ def run_scanner(
                         "analyzing",
                         "ready_for_ingestion",
                         "content_unchanged",
+                        "triggered",
+                        "ingestion_queued",
+                        "ingesting",
+                        "analysis_failed",
                     ])
                 )
-                existing = db.scalar(stmt)
+                existing = db.scalar(stmt.order_by(PendingUpdate.detection_timestamp.desc()))
+                active_ingestion = {"triggered", "ingestion_queued", "ingesting"}
 
                 try:
                     if tipo_fonte == "cadastro":
@@ -730,7 +811,73 @@ def run_scanner(
                     continue
 
                 if not _has_confirmed_artifact_change(probe_res):
-                    if existing is not None and probe_res.get("decision") == "unchanged":
+                    if existing is not None and existing.status in active_ingestion:
+                        scan_item["pending_update_id"] = str(existing.id)
+                        scan_item["pending_status"] = existing.status
+                        scan_item["existing_pending_action"] = "active_ingestion_skipped"
+                        scan_item["member_scan"] = {"analyzed": False, "stop_reason": "ingestion_in_progress"}
+                        scan_items.append(scan_item)
+                        continue
+                    if existing is not None and existing.status == "content_unchanged":
+                        scan_item["pending_update_id"] = str(existing.id)
+                        scan_item["pending_status"] = existing.status
+                        scan_item["existing_pending_action"] = "awaiting_reference_update"
+                        scan_item["member_scan"] = _build_member_scan_summary(db, existing.id)
+                        scan_items.append(scan_item)
+                        continue
+                    if (
+                        force_analysis
+                        and existing is not None
+                        and existing.status in {"change_detected", "analysis_queued", "ready_for_ingestion", "analysis_failed"}
+                        and probe_res.get("decision") == "unchanged"
+                    ):
+                        scan_item["pending_update_id"] = str(existing.id)
+                        if last_run is None:
+                            existing.last_successful_run_id = None
+                            sources_without_scope.append(tipo_fonte)
+                            scan_item["artifact_decision"] = "skipped"
+                            scan_item["decision_reason"] = "no_successful_ingestion_baseline"
+                            scan_item["existing_pending_action"] = "revalidation_skipped"
+                            scan_item["pending_status"] = existing.status
+                            scan_item["member_scan"] = {
+                                "analyzed": False,
+                                "stop_reason": "no_successful_ingestion_baseline",
+                            }
+                            db.commit()
+                            scan_items.append(scan_item)
+                            continue
+                        existing.last_successful_run_id = last_run.id
+                        existing.last_probe_timestamp = _agora()
+                        analyzed_pending = run_deep_analysis(db, existing.id, force_revalidate=True)
+                        summary = analyzed_pending.change_summary or {}
+                        scan_item["pending_status"] = analyzed_pending.status
+                        scan_item["existing_pending_action"] = "revalidated"
+                        scan_item["member_scan"] = _build_member_scan_summary(db, analyzed_pending.id)
+                        if (
+                            analyzed_pending.status == "ready_for_ingestion"
+                            and summary.get("content_changed") is True
+                            and int(summary.get("total_changes") or 0) > 0
+                            and not summary.get("required_missing")
+                        ):
+                            scan_item["artifact_decision"] = "changed"
+                            scan_item["decision_reason"] = "deep_content_change_confirmed"
+                        elif analyzed_pending.status == "content_unchanged":
+                            scan_item["decision_reason"] = "deep_content_unchanged"
+                        elif summary.get("required_missing"):
+                            scan_item["artifact_decision"] = "error"
+                            scan_item["decision_reason"] = "required_files_missing"
+                        elif analyzed_pending.status == "analysis_failed":
+                            scan_item["artifact_decision"] = "error"
+                            scan_item["decision_reason"] = "deep_analysis_failed"
+                        else:
+                            scan_item["artifact_decision"] = "unknown"
+                            scan_item["decision_reason"] = "deep_analysis_inconclusive"
+                        scan_items.append(scan_item)
+                        continue
+                    if (
+                        existing is not None
+                        and probe_res.get("decision") == "unchanged"
+                    ):
                         _mark_pending_stale(existing)
                         scan_item["existing_pending_action"] = "marked_stale"
                     stop_reason = "artifact_unchanged" if probe_res.get("decision") == "unchanged" else "probe_inconclusive"
@@ -740,6 +887,35 @@ def run_scanner(
 
                 content_len = probe_res.get("probe_content_length", probe_res.get("resource_content_length"))
                 probe_len = int(content_len) if content_len is not None and str(content_len).isdigit() else None
+
+                if existing is not None and existing.status in active_ingestion:
+                    scan_item["pending_update_id"] = str(existing.id)
+                    scan_item["pending_status"] = existing.status
+                    scan_item["existing_pending_action"] = "active_ingestion_skipped"
+                    scan_item["member_scan"] = {"analyzed": False, "stop_reason": "ingestion_in_progress"}
+                    scan_items.append(scan_item)
+                    continue
+
+                terminal_versions = list(db.scalars(
+                    select(PendingUpdate)
+                    .where(
+                        PendingUpdate.fonte == tipo_fonte,
+                        PendingUpdate.ano == ano,
+                        PendingUpdate.status.in_(["discarded", "ingestion_failed"]),
+                    )
+                    .order_by(PendingUpdate.detection_timestamp.desc())
+                ).all())
+                terminal = next(
+                    (item for item in terminal_versions if _pending_matches_probe(item, probe_res)),
+                    None,
+                )
+                if terminal is not None:
+                    scan_item["pending_update_id"] = str(terminal.id)
+                    scan_item["pending_status"] = terminal.status
+                    scan_item["existing_pending_action"] = "manual_review_same_artifact"
+                    scan_item["member_scan"] = {"analyzed": False, "stop_reason": "same_terminal_artifact"}
+                    scan_items.append(scan_item)
+                    continue
 
                 pending = existing
                 if pending is None:
@@ -777,10 +953,17 @@ def run_scanner(
                         probe_res.get("resource_last_modified"),
                     )
                     pending.probe_content_length = probe_len
-                    pending.change_summary = probe_res.get("change_summary")
+                    if force_analysis:
+                        pending.last_successful_run_id = last_run.id if last_run is not None else None
+                    if pending.status != "ready_for_ingestion" or force_analysis:
+                        pending.change_summary = probe_res.get("change_summary")
                 scan_item["pending_update_id"] = str(pending.id)
-                if settings.auto_analyze_on_detect:
-                    analyzed_pending = run_deep_analysis(db, pending.id)
+                if force_analysis or settings.auto_analyze_on_detect:
+                    analyzed_pending = (
+                        run_deep_analysis(db, pending.id, force_revalidate=True)
+                        if force_analysis
+                        else run_deep_analysis(db, pending.id)
+                    )
                     scan_item["pending_status"] = analyzed_pending.status
                     scan_item["member_scan"] = _build_member_scan_summary(db, pending.id)
                 else:
@@ -798,7 +981,7 @@ def run_scanner(
             "trigger": trigger,
             "source_count": len(fontes),
             "sources_scanned": source_names_scanned,
-            "sources_without_scope": sorted(sources_without_scope),
+            "sources_without_scope": sorted(set(sources_without_scope)),
             "expected_scopes": len(checked_items),
             "scanned_scopes": len(checked_items),
             "detected_count": len(detected_updates),
@@ -806,7 +989,7 @@ def run_scanner(
             "changed_count": sum(1 for item in checked_items if item.get("artifact_decision") == "changed"),
             "inconclusive_count": sum(1 for item in checked_items if item.get("artifact_decision") == "unknown"),
             "error_count": sum(1 for item in checked_items if item.get("artifact_decision") == "error"),
-            "skipped_count": len(sources_without_scope),
+            "skipped_count": sum(1 for item in scan_items if item.get("artifact_decision") == "skipped"),
             "detected_ids": [str(item.id) for item in detected_updates],
             "items": scan_items,
         }
@@ -836,15 +1019,29 @@ def run_scanner(
             }
             db.commit()
         raise
+    finally:
+        control = db.get(WorkerScheduleControl, 1)
+        if control is not None and control.active_scan_run_id == scan_run_identifier:
+            control.active_scan_run_id = None
+            control.active_scan_since = None
+            db.commit()
 
 
-def run_deep_analysis(db: Session, pending_update_id: uuid.UUID) -> PendingUpdate:
+def run_deep_analysis(
+    db: Session,
+    pending_update_id: uuid.UUID,
+    *,
+    force_revalidate: bool = False,
+) -> PendingUpdate:
     settings = get_settings()
     pending = db.get(PendingUpdate, pending_update_id)
     if pending is None:
         raise ValueError(f"PendingUpdate not found: {pending_update_id}")
 
-    if pending.status not in ("change_detected", "analysis_queued", "content_unchanged"):
+    allowed_statuses = {"change_detected", "analysis_queued", "content_unchanged"}
+    if force_revalidate:
+        allowed_statuses.update({"ready_for_ingestion", "analysis_failed"})
+    if pending.status not in allowed_statuses:
         return pending
 
     pending.status = "analyzing"

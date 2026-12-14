@@ -50,7 +50,7 @@ O chart Helm expoe `worker.replicaCount` e `worker.concurrency`. O total aproxim
 
 O worker pesado consome apenas `ingestion`; um deployment separado de controle consome `ingestion_control` e `celery`. O controle deve permanecer com uma replica para serializar a admissao global. O worker usa `worker_prefetch_multiplier=1` e `-Ofair`, portanto cada slot reserva uma task por vez. Em clusters pequenos, mantenha replicas, concorrencia e janelas baixos. Em clusters maiores, aumente o limite global e a capacidade do worker de forma coordenada, mantendo o controle em uma replica, e revise os pools de conexao do PostgreSQL, pois cada processo Celery cria seu proprio pool.
 
-Ingestao e materializacao usam workers e filas separados. Materializacao permanece na fila `analise_materializacao` e tem seus proprios parametros `materializationWorker.replicaCount` e `materializationWorker.concurrency`. O gate impede que novos chunks de materializacao comecem durante ingestao ativa ou pausa manual.
+Ingestao e materializacao usam workers e filas separados. Chunks e materializacoes individuais permanecem em `analise_materializacao`; orquestracao de campanhas e varreduras de recuperacao/reconciliacao usam `analise_materializacao_control`, consumida por um worker dedicado com uma replica e concorrencia 1. A janela global de chunks e derivada de `materializationWorker.replicaCount x materializationWorker.concurrency`; `materializationWorker.maxActiveChunks` opcional limita esse total, e o limite por campanha e aplicado dentro da janela. O gate impede que novos chunks comecem durante ingestao ativa ou pausa manual.
 
 ### Visao da Arquitetura
 
@@ -1046,8 +1046,44 @@ Definida no modulo `config` (variaveis de ambiente com prefixo `INGESTION_`):
 | `INGESTION_STAGE_BATCH_SIZE` | `5000` | Linhas por batch durante stage |
 | `INGESTION_PROMOTE_BATCH_SIZE` | `5000` | Linhas por batch durante promocao |
 | `STORAGE_DIR` | `data/storage` | Diretorio para arquivos temporarios |
+| `INGESTION_HISTORY_STORAGE_BACKEND` | `local` | Backend dos snapshots historicos: `local` ou `s3` compativel |
+| `INGESTION_HISTORY_ENABLED_SOURCES` | fontes suportadas | Fontes cuja captura historica esta ativa; lista separada por virgula, vazia desativa novas capturas |
+| `INGESTION_HISTORY_STORAGE_PREFIX` | `ingestion-history/` | Namespace de objetos historicos, separado dos artifacts operacionais |
+| `INGESTION_HISTORY_S3_ENDPOINT_URL` | vazio | Endpoint do object storage S3 compativel |
+| `INGESTION_HISTORY_S3_BUCKET` | vazio | Bucket que armazena snapshots; pode ser compartilhado com prefixo exclusivo |
+| `INGESTION_HISTORY_S3_REGION` | `auto` | Regiao do backend S3 compativel |
+| `INGESTION_HISTORY_S3_ACCESS_KEY_ID` | vazio | Credencial de acesso fornecida pelo ambiente/Secret |
+| `INGESTION_HISTORY_S3_SECRET_ACCESS_KEY` | vazio | Segredo de acesso fornecido pelo ambiente/Secret |
 | `CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB` | `1500000` | Limite de memoria do worker (KB) antes de restart |
 | `WORKER_REPLICAS` | `4` | Numero de replicas do Celery worker no docker-compose |
+
+O armazenamento local do historico exige que API e workers compartilhem o mesmo volume persistente; no Docker Compose do repositorio, o workspace montado em `/app` atende esse requisito. Em implantacoes com varios pods, use o backend S3 compativel ou outro Artifact Store compartilhado. O Helm inicia com `INGESTION_HISTORY_ENABLED_SOURCES` vazio e exige o nome de um bucket quando o backend S3 esta ativo; o bucket pode ser compartilhado se o prefixo do historico for exclusivo. Neste cluster, o overlay `deploy/helm/tucano-cvm/values-production-history-r2.yaml` usa o bucket `tucano-cvm`, prefixo `ingestion-history/` e credenciais referenciadas do Secret existente. Credenciais devem vir de Kubernetes Secrets, nunca do ConfigMap. Ative fontes por grupos ou em conjunto depois de validar leitura e escrita do Artifact Store, migrar o banco com `alembic upgrade head` e confirmar a primeira captura completa por escopo. O S3 usa escrita condicional quando suportada pelo cliente e endpoint; em clientes antigos ou endpoints compativeis que nao suportam essa operacao, verifica se a chave SHA-256 ja existe e reutiliza o objeto somente se tamanho e checksum conferirem. Cada novo upload e lido de volta e verificado antes da transacao que publica a referencia; falha nessa verificacao impede a publicacao, mas pode deixar um objeto sem referencia para uma futura limpeza controlada. Desativar a captura nao remove versoes publicadas nem impede sua consulta. O historico nao faz backfill de runs anteriores a ativacao.
+
+### Coleta controlada de objetos órfãos
+
+Uploads interrompidos antes do commit podem deixar objetos sem referência. A coleta é manual, não é agendada, e percorre todos os manifests de versões de membros e pacotes antes de considerar qualquer remoção. Se algum manifest referenciado estiver ausente, corrompido ou incompatível, a coleta aborta sem apagar objetos. A janela padrão é de 14 dias e o mínimo aceito é de um dia.
+
+No Compose, primeiro gere um relatório sem exclusão:
+
+```bash
+docker compose run --rm cvm_api python -m app.services.ingestion.history_artifact_gc
+```
+
+Depois de revisar `eligible_objects` e `eligible_bytes`, a exclusão exige `--apply` e conexão PostgreSQL:
+
+```bash
+docker compose run --rm cvm_api python -m app.services.ingestion.history_artifact_gc --grace-days 14 --apply
+```
+
+Em produção, execute o comando dentro do ambiente que tenha acesso ao mesmo banco e ao bucket/prefixo configurado. Antes da primeira execução com `--apply`, confirme que todas as réplicas API e worker já usam a versão com lock compartilhado de publicação. A coleta usa um lock advisory transacional exclusivo durante a varredura e a exclusão; os publicadores atuais usam o mesmo lock em modo compartilhado. Isso pausa temporariamente apenas a publicação de histórico, sem remover referências de versões antigas. Para S3 versionado, a credencial precisa de `ListBucket` e `ListBucketVersions` restritas ao prefixo configurado, além de `DeleteObject` e `DeleteObjectVersion` nesse prefixo e das permissões de leitura e gravação já usadas. Se `ListObjectVersions` não for implementado pelo endpoint (como no R2), o coletor usa `DeleteObject` e valida a remoção com `HeadObject`; nesse caso, conceda `GetObject`. Falhas de permissão continuam abortando a coleta. A exclusão remove as versões que o endpoint permite enumerar da chave órfã exata, sem afetar chaves que apenas compartilham o prefixo. `eligible_bytes` soma o tamanho dos objetos atuais visíveis, não mede cópias não correntes do bucket. Faça o dry-run novamente imediatamente antes da aplicação; um relatório dry-run não reserva os objetos candidatos.
+
+A exclusão S3 não é transacional. Se houver falha durante a remoção, alguns órfãos elegíveis podem já ter sido apagados; os restantes podem ser processados depois de um novo dry-run. Chaves ocultas por um delete marker atual não são listadas por `ListObjectsV2` e não entram nessa coleta. O backend usa escrita condicional por chave SHA-256 quando suportada; em fallback sem essa condição, uploads simultâneos ainda podem criar cópias físicas iguais.
+
+### Backup e restauração do histórico
+
+Metadados e heads no PostgreSQL e os objetos referenciados no Artifact Store formam um único conjunto de recuperação. Para restaurar um ponto do PostgreSQL, restaure também todos os objetos SHA-256 alcançáveis pelos manifests nesse ponto e mantenha seus bytes íntegros. Objetos extras no Artifact Store são seguros e podem ser avaliados pelo coletor depois da restauração; referência sem objeto correspondente não é recuperável pelo banco sozinho.
+
+Restaure os objetos antes do PostgreSQL e só reabra API, workers e coleta depois de ambos estarem disponíveis. Leituras validam tamanho e SHA-256 dos manifests e camadas; objeto ausente, inválido ou divergente falha fechado com erro de histórico inválido, sem reconstruir silenciosamente um diff. A coleta atual marca referências do banco ativo, não as referências exclusivas de backups antigos. Portanto, retenha cada objeto exigido por um backup PostgreSQL enquanto esse ponto de recuperação permanecer válido, ou desative `--apply` até que a política de backup do Artifact Store garanta essa retenção. O roteiro reproduzível de backup/restauração e sua validação com o serviço de produção permanecem na issue de rollout.
 
 Anos iniciais por fonte (environment vars):
 

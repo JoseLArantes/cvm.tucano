@@ -14,6 +14,7 @@ Esta documentacao cobre o comportamento atual do sistema:
 - disparo de sincronizacoes anuais e de cadastro;
 - preprocessamento manual em duas etapas;
 - monitoramento de execucoes administrativas e runs tecnicas;
+- consulta de versoes capturadas, recuperacao dos valores historicos e comparacao por chave;
 - cancelamento de run inteira ou de member individual;
 - replay de run, replay de quarentena e recover administrativo;
 - inventario de members, fases, quarentena e snapshot consolidado de operacao.
@@ -103,6 +104,10 @@ Campos complementares:
 | `GET` | `/ingestion/runs/{run_id}` | detalhe completo da run |
 | `GET` | `/ingestion/runs/{run_id}/phases` | timeline persistida de fases |
 | `GET` | `/ingestion/runs/{run_id}/members` | inventario paginado de members |
+| `GET` | `/ingestion/historico/versoes` | listar versoes capturadas com filtros e cursor |
+| `GET` | `/ingestion/historico/versoes/{version_id}` | consultar manifesto, cobertura e linhagem da versao |
+| `GET` | `/ingestion/historico/versoes/{version_id}/registros` | recuperar registros normalizados da versao |
+| `GET` | `/ingestion/historico/versoes/{version_id}/alteracoes` | comparar a versao com sua base ou outra versao |
 | `GET` | `/ingestion/operations` | snapshot consolidado do cluster |
 
 ### Cancelamento e recuperacao
@@ -172,5 +177,6 @@ Decisao operacional atual: `typed_csv` continua sendo o formato default.
 
 - [Disparo de Sincronizações](./dispatch.md)
 - [Monitoramento](./monitoring.md)
+- [Histórico consultável de arquivos](./version-history.md)
 - [Quarentena e Replay](./quarantine.md)
 - [Identidade e Auditoria](./identity.md)

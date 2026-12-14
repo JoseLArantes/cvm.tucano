@@ -9,6 +9,7 @@ from app.models.analise import (
     AnaliseMaterializacaoExecucao,
     AnaliseMaterializacaoReconciliacao,
 )
+from app.models.analise_matriz import MatrixProjection, MatrixProjectionJob
 from app.models.cgvn import CgvnDocumento, CgvnPratica
 from app.models.companhia import Companhia
 from app.models.fca import (
@@ -20,6 +21,7 @@ from app.models.fca import (
     FcaGeral,
     FcaValorMobiliario,
 )
+from app.models.fii import FiiInformeAtivoPassivo, FiiInformeComplemento, FiiInformeGeral
 from app.models.financeiro import ComposicaoCapital, DemonstracaoFinanceira, DocumentoFinanceiro, ParecerFinanceiro
 from app.models.fre import (
     FreAcaoEntregue,
@@ -49,8 +51,10 @@ from app.models.fre import (
     FreEmpregadoPosicaoFaixaEtaria,
     FreEmpregadoPosicaoGenero,
     FreEmpregadoPosicaoLocal,
+    FreEndividamento,
     FreMembroComite,
     FreMercadoEstrangeiro,
+    FreObrigacao,
     FreOutroValorMobiliario,
     FreParticipacaoSociedade,
     FrePlanoRecompra,
@@ -79,6 +83,13 @@ from app.models.ingestion import (
     IngestionFileMember,
     IngestionFileMemberPayload,
     IngestionFinanceiroStageRow,
+    IngestionHistoryHead,
+    IngestionHistoryPackageHead,
+    IngestionHistoryPackageMember,
+    IngestionHistoryPackageMemberVersion,
+    IngestionHistoryPackageObservation,
+    IngestionHistoryPackageVersion,
+    IngestionHistoryVersion,
     IngestionPhaseExecution,
     IngestionRow,
     IngestionRowEvent,
@@ -90,6 +101,8 @@ from app.models.ingestion import (
 )
 from app.models.ingestion_queue import IngestionQueueBatch, IngestionQueueControl, IngestionQueueItem
 from app.models.ipe import IpeDocumento
+from app.models.isin import ReferenciaIsin
+from app.models.obrigacoes_contratuais import ObrigacaoContratualRegistro
 from app.models.setores import (
     Setor,
     SetorAlias,
@@ -103,6 +116,7 @@ from app.models.setores import (
 from app.models.sincronizacao import ExecucaoSincronizacao, HistoricoAlteracaoCampo, RegistroQuarentena
 from app.models.usuario import Usuario
 from app.models.vlmo import VlmoConsolidado, VlmoDocumento
+from app.models.worker_schedule import WorkerSchedule, WorkerScheduleControl, WorkerScheduleRun
 from app.updates.models import (
     AcknowledgedArtifactReference,
     PendingUpdate,
@@ -112,6 +126,9 @@ from app.updates.models import (
 )
 
 __all__ = [
+    "MatrixProjection",
+    "MatrixProjectionJob",
+    "ReferenciaIsin",
     "AnaliseContextoRevision",
     "AnaliseFatoRevision",
     "AnaliseFundamentalistaSnapshot",
@@ -131,6 +148,9 @@ __all__ = [
     "DemonstracaoFinanceira",
     "DocumentoFinanceiro",
     "ExecucaoSincronizacao",
+    "FiiInformeAtivoPassivo",
+    "FiiInformeComplemento",
+    "FiiInformeGeral",
     "FcaAuditor",
     "FcaDepartamentoAcionistas",
     "FcaDocumento",
@@ -142,6 +162,7 @@ __all__ = [
     "FreAuditor",
     "FreCapitalSocial",
     "FreDocumento",
+    "FreEndividamento",
     "FreEmpregadoLocalDeclaracaoGenero",
     "FreEmpregadoLocalDeclaracaoRaca",
     "FreEmpregadoLocalFaixaEtaria",
@@ -177,6 +198,8 @@ __all__ = [
     "FreDireitoAcao",
     "FreVolumeValorMobiliario",
     "FreOutroValorMobiliario",
+    "FreObrigacao",
+    "ObrigacaoContratualRegistro",
     "FreTitularValorMobiliario",
     "FreMercadoEstrangeiro",
     "FreTituloExterior",
@@ -188,6 +211,13 @@ __all__ = [
     "FreAdministradorDeclaracaoRaca",
     "FreAdministradorPcd",
     "HistoricoAlteracaoCampo",
+    "IngestionHistoryHead",
+    "IngestionHistoryPackageHead",
+    "IngestionHistoryPackageMember",
+    "IngestionHistoryPackageMemberVersion",
+    "IngestionHistoryPackageObservation",
+    "IngestionHistoryPackageVersion",
+    "IngestionHistoryVersion",
     "IngestionAttempt",
     "IngestionCancellationRequest",
     "IngestionFile",
@@ -217,6 +247,9 @@ __all__ = [
     "SourceDeliverySnapshot",
     "SourceMemberSnapshot",
     "Usuario",
+    "WorkerSchedule",
+    "WorkerScheduleControl",
+    "WorkerScheduleRun",
     "VlmoConsolidado",
     "VlmoDocumento",
     "PendingUpdate",

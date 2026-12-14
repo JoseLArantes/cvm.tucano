@@ -10,7 +10,12 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from app.api.auth import validar_token_api
 from app.api.routers import protected_router, public_router
 from app.core.config import Settings, get_settings
-from app.core.observabilidade import ObservabilidadeMiddleware, configurar_logging, criar_app_metricas
+from app.core.observabilidade import (
+    ObservabilidadeMiddleware,
+    configurar_logging,
+    criar_app_metricas,
+    registrar_timeout_pool_banco,
+)
 from app.mcp.security import McpAuthError, validate_http_bearer
 from app.mcp.settings import McpSettings, get_mcp_settings
 
@@ -74,8 +79,26 @@ OPENAPI_TAGS = [
         "description": "Verificação simples de disponibilidade da API.",
     },
     {
+        "name": "worker-schedules",
+        "description": (
+            "Configuração e acompanhamento de tarefas recorrentes dos workers. O job disponível é Atualizações, "
+            "com verificação manual ou ingestão automática validada."
+        ),
+    },
+    {
         "name": "companhias",
         "description": "Consulta cadastral da entidade raiz `companhias`.",
+    },
+    {
+        "name": "isin",
+        "description": "Consulta da referência importada de ISINs de ações e disparo da importação dos arquivos de emissores e numeração.",
+    },
+    {
+        "name": "fiis",
+        "description": (
+            "Catálogo e informes mensais de fundos imobiliários e classes, com histórico, indicadores, "
+            "composição financeira e proveniência dos dados publicados pela CVM."
+        ),
     },
     {
         "name": "analise",
@@ -182,7 +205,8 @@ app.add_middleware(ObservabilidadeMiddleware, habilitar_metricas=settings.enable
 
 
 @app.exception_handler(SQLAlchemyTimeoutError)
-async def responder_pool_banco_saturado(_: Request, __: SQLAlchemyTimeoutError) -> JSONResponse:
+async def responder_pool_banco_saturado(request: Request, __: SQLAlchemyTimeoutError) -> JSONResponse:
+    registrar_timeout_pool_banco(request)
     return JSONResponse(
         status_code=503,
         content={

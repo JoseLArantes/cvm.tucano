@@ -21,6 +21,10 @@ Para cada tipo de tela:
 | linha do tempo e ciclo de vida do member | `GET /ingestion/members/{member_name}/timeline` |
 | auditoria do disparo | `GET /ingestion/sincronizacoes` |
 | detalhe da execucao administrativa | `GET /ingestion/sincronizacoes/{id_execucao}` |
+| lista de versoes de dados capturadas | `GET /ingestion/historico/versoes` |
+| manifesto de uma versao capturada | `GET /ingestion/historico/versoes/{version_id}` |
+| registros de uma versao | `GET /ingestion/historico/versoes/{version_id}/registros` |
+| comparacao entre duas versoes | `GET /ingestion/historico/versoes/{version_id}/alteracoes` |
 | snapshot global do cluster | `GET /ingestion/operations` |
 | lotes e posições da fila de admissão | `GET /ingestion/queue` |
 | limpeza transitoria de run cancelada/falha | `POST /ingestion/runs/{run_id}/cleanup-transient-state` |
@@ -78,6 +82,34 @@ Leitura recomendada do rerun anual:
 - `quality_summary.members_reused_from_failed_parent`
 - `artifact_snapshot.storage_uri`
 - `artifact_snapshot.storage_role`
+
+## Histórico de valores por versão
+
+Os endpoints de histórico consultam os valores normalizados e também os registros brutos capturados pelo pipeline. Cada versão pertence a um escopo de arquivo e membro, possui UUID próprio e pode referenciar uma versão base comparável. Repetir os mesmos bytes em outra ingestão não torna os IDs de versão intercambiáveis. O SHA-256 identifica o conteúdo do arquivo capturado, `contrato_version` identifica a regra usada para representar os registros e `identity_strategy` informa se o pareamento usa chave natural (`natural_key`) ou conteúdo com multiplicidade (`content_hash_multiset`).
+
+O histórico começa na ativação para cada escopo. Versões anteriores à primeira captura histórica permanecem disponíveis na timeline operacional de arquivos, sem garantia de recuperação dos valores.
+
+`GET /ingestion/historico/versoes` aceita `file_id`, `run_id` ou `sha256`, além de `cursor` e `limit` (padrão 100, máximo 200). Retorna `items`, `next_cursor` e `total` quando conhecido. O cursor é opaco e deve ser usado com os mesmos filtros.
+
+`GET /ingestion/historico/versoes/{version_id}` retorna manifesto, linhagem, hash, contrato, cobertura e contagens de comparação. Consulte primeiro o manifesto para descobrir o `member_name` associado a uma versão.
+
+`GET /ingestion/historico/versoes/{version_id}/registros` retorna os registros capturados para a versão. Consulte `row_kind` no manifesto para saber se os valores são normalizados, `raw_csv` ou `raw_text`. Aceita `member_name`, `cursor`, `limit` (padrão 100, máximo 500) e `key`, que deve ser um objeto JSON com a identidade do registro. `member_name` é opcional: quando omitido, usa o membro do manifesto; quando informado, deve corresponder à versão. A resposta informa cobertura, `items`, `next_cursor` e `total` quando conhecido.
+
+`GET /ingestion/historico/versoes/{version_id}/alteracoes` compara o alvo com sua base comparável anterior ou com o UUID de `base_version_id`. Também aceita `member_name`, `cursor`, `limit`, `change_type` (`added`, `removed`, `updated` ou `variants_changed`) e `key` em JSON. Cada item contém a chave natural, valores `previous` e `current`, campos alterados quando o pareamento é inequívoco e contagem de ocorrências para a comparação genérica. Para `variants_changed`, os valores anteriores e atuais são listas. O resumo só é preenchido quando as contagens se referem à base usada; a resposta devolve `coverage` para interpretar retiradas.
+
+As comparações usam chaves naturais ou ocorrências de valores. Número da linha CSV é apenas proveniência e não cria uma mudança quando linhas se deslocam. Uma chave presente apenas na base conta como retirada somente quando a cobertura permite concluir que o escopo foi capturado integralmente. Quando uma identidade tem mais de uma variante de valor, a API retorna `variants_changed` com os valores anteriores e atuais em listas.
+
+Exemplo de consulta por chave natural:
+
+```bash
+curl -G 'http://localhost:8007/ingestion/historico/versoes/00000000-0000-0000-0000-000000000000/registros' \
+  -H 'Authorization: Bearer <token-admin>' \
+  --data-urlencode 'key={"codigo_cvm":"12345"}'
+```
+
+Uma versão ou base explicitamente indicada que não existe retorna `404`. Versões sem base comparável, versões incompatíveis ou sem cobertura suficiente para inferir retiradas retornam `409`. Chave, cursor ou filtros inválidos retornam `422`. Falha temporária de leitura no Artifact Store retorna `503` com `detail=artifact_store_indisponivel`; manifesto/camada ausente ou corrompida, ou checksum inválido, retorna `503` com `detail=artifact_historico_invalido`. Uma comparação compatível sem alterações retorna `200` com `items` vazio.
+
+`change_summary` continua descrevendo drift estrutural de pacote e membros. `GET /ingestion/alteracoes` continua listando eventos do histórico legado de campos de domínio. Para comparar o conteúdo de duas versões capturadas, use os endpoints `/ingestion/historico/versoes/.../alteracoes`.
 - `member_snapshot_summary.by_status`
 - `member_snapshot_summary.members[].raw_artifact_uri`
 - `member_snapshot_summary.members[].normalized_artifact_uri`
@@ -263,7 +295,8 @@ Ingestao e materializacao usam filas separadas:
 | --- | --- |
 | `ingestion` | cadastro, preparação de ZIP, CSV e finalização admitidos |
 | `ingestion_control` | seleção global, outbox e reconciliação da fila de ingestão |
-| `analise_materializacao` | chunks e campanhas de materializacao |
+| `analise_materializacao` | chunks e materializacoes individuais |
+| `analise_materializacao_control` | orquestracao de campanhas e sweeps de controle |
 
 O worker de ingestão pesado consome somente `ingestion`. Um worker de controle separado consome `ingestion_control` e
 `celery`, preservando capacidade para seleção, outbox e recovery enquanto uma etapa usa CPU ou banco. O PostgreSQL
@@ -278,6 +311,10 @@ sejam persistidas. O worker revalida a fila antes de iniciar um ZIP e devolve um
 original se um CSV tiver passado à frente.
 
 O gate de materializacao bloqueia a execucao de novos chunks de materializacao quando ha ingestao ativa ou pausa manual. Ele nao bloqueia workers de ingestao.
+
+O worker `materialization-control-worker` consome somente `analise_materializacao_control`, com uma replica e concorrencia 1. O worker de materializacao consome chunks em `analise_materializacao`. A janela global de chunks ativos e derivada de `materializationWorker.replicaCount x materializationWorker.concurrency`; `materializationWorker.maxActiveChunks` define um limite explicito quando maior que zero. O limite por campanha continua sendo aplicado dentro dessa janela. Chunks `queued` vencem pelo tempo maximo de espera na fila; chunks `running` vencem por lease sem heartbeat, e o monitoramento registra esses motivos separadamente.
+
+No endpoint `GET /analise/materializacoes/monitoramento`, consulte `fila.materialization_queue_depth` e `fila.materialization_control_queue_depth` separadamente. Os dois valores sao amostras do Redis; campanhas, itens e chunks persistidos no PostgreSQL sao a fonte autoritativa quando o broker esta indisponivel.
 
 ## Limpeza transitoria
 

@@ -4,8 +4,8 @@ from app.core.config import Settings
 
 
 def test_pool_padrao_suporta_concorrencia_http_operacional() -> None:
-    assert Settings.model_fields["database_pool_size"].default == 5
-    assert Settings.model_fields["database_max_overflow"].default == 3
+    assert Settings.model_fields["database_pool_size"].default == 2
+    assert Settings.model_fields["database_max_overflow"].default == 1
     assert Settings.model_fields["database_pool_timeout_seconds"].default == 10
 
 
@@ -17,6 +17,45 @@ def test_normaliza_database_url_postgresql_para_psycopg() -> None:
 def test_preserva_database_url_ja_normalizada() -> None:
     settings = Settings(DATABASE_URL="postgresql+psycopg://usuario:senha@db:5432/cvm")
     assert settings.database_url == "postgresql+psycopg://usuario:senha@db:5432/cvm"
+
+
+def test_configura_pgbouncer_e_janela_de_materializacao() -> None:
+    settings = Settings.model_validate(
+        {
+            "DB_USE_PGBOUNCER": True,
+            "DB_PGBOUNCER_HOST": "pooler",
+            "DB_PGBOUNCER_PORT": 6432,
+            "DB_PGBOUNCER_DATABASE_NAME": "cvm_workers",
+            "DB_SSLMODE": "verify-full",
+            "ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME": "analise_materializacao_control",
+            "ANALISE_MATERIALIZACAO_DEDUP_WINDOW_SECONDS": 300,
+            "ANALISE_MATERIALIZACAO_WORKER_REPLICAS": 2,
+            "ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY": 3,
+            "ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS": 4,
+        }
+    )
+
+    assert settings.database_use_pgbouncer is True
+    assert settings.database_pgbouncer_host == "pooler"
+    assert settings.database_pgbouncer_port == 6432
+    assert settings.database_pgbouncer_name == "cvm_workers"
+    assert settings.database_sslmode == "verify-full"
+    assert settings.analise_materializacao_control_queue_name == "analise_materializacao_control"
+    assert settings.analise_materializacao_dedup_window_seconds == 300
+    assert settings.analise_materializacao_worker_replicas == 2
+    assert settings.analise_materializacao_worker_concurrency == 3
+    assert settings.analise_materializacao_max_active_chunks == 4
+
+
+def test_configura_fontes_habilitadas_para_historico_de_ingestao() -> None:
+    settings = Settings.model_validate(
+        {"INGESTION_HISTORY_ENABLED_SOURCES": " cadastro, dfp,itr,, "}
+    )
+
+    assert settings.ingestion_history_enabled_source_set == frozenset({"cadastro", "dfp", "itr"})
+    assert Settings.model_validate(
+        {"INGESTION_HISTORY_ENABLED_SOURCES": ""}
+    ).ingestion_history_enabled_source_set == frozenset()
 
 
 def test_configura_ttl_token_por_alias() -> None:

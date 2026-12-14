@@ -9,6 +9,9 @@ services:
       - "8007:8007"
     env_file:
       - .env
+    environment:
+      ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY: ${ANALISE_MATERIALIZACAO_WORKER_CONCURRENCY:-2}
+      ANALISE_MATERIALIZACAO_WORKER_REPLICAS: ${ANALISE_MATERIALIZACAO_WORKER_REPLICAS:-1}
     volumes:
       - .:/app
       - /Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data:/Volumes/Sandisk2Mac/TEMP_DATA_TUCANO/cvm_data

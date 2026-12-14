@@ -1,13 +1,17 @@
 import io
 import zipfile
 from datetime import UTC, date, datetime
+from pathlib import Path
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.companhia import Companhia
-from app.models.ingestion import IngestionRow, QuarantineItem
+from app.models.ingestion import IngestionHistoryVersion, IngestionRow, QuarantineItem
 from app.models.vlmo import VlmoConsolidado, VlmoDocumento
+from app.services.ingestion import history
+from app.services.ingestion.versioned_artifact_store import LocalVersionedArtifactStore
 from app.services.ingestion.vlmo import sincronizar_vlmo
 
 
@@ -46,6 +50,8 @@ def _companhia() -> Companhia:
 def _build_zip(
     *,
     tipo_operacao: str = "Compra",
+    protocolo: str = "123456",
+    link_download: str = "http://vlmo/documento",
     extra_column: bool = True,
     missing_categoria_header: bool = False,
 ) -> bytes:
@@ -79,9 +85,9 @@ def _build_zip(
             "2025-01-15",
             "Original",
             "",
-            "123456",
+            protocolo,
             "1",
-            "http://vlmo/documento",
+            link_download,
         ]
         if missing_categoria_header:
             valores_documento.pop(4)
@@ -175,6 +181,17 @@ def test_sincronizar_vlmo_idempotency_and_quarantine(db_session: Session) -> Non
 
     resultado1 = sincronizar_vlmo(db_session, 2025, downloader=lambda _: _build_zip())
     assert resultado1["status"] == "sucesso"
+    from app.services.ingestion.history import has_complete_member_history
+    from app.services.ingestion.vlmo import map_vlmo_members
+
+    _, _, required_members, _ = map_vlmo_members(2025)
+    assert has_complete_member_history(
+        db_session,
+        tipo_fonte="vlmo",
+        ano=2025,
+        member_names=required_members,
+        row_kind="raw_csv",
+    )
 
     documento = db_session.scalar(select(VlmoDocumento))
     consolidado = db_session.scalar(select(VlmoConsolidado))
@@ -222,3 +239,62 @@ def test_sincronizar_vlmo_tolerates_duplicate_alternate_document_key(db_session:
     assert resultado["status"] == "sucesso"
     documentos = list(db_session.execute(select(VlmoDocumento)).scalars())
     assert len(documentos) == 1
+
+
+@pytest.mark.parametrize(
+    ("protocolo", "expected_change_types"),
+    [
+        ("123456", {"updated"}),
+        ("", {"inserted", "removed"}),
+    ],
+)
+def test_vlmo_history_uses_protocol_identity_and_occurrence_fallback(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    protocolo: str,
+    expected_change_types: set[str],
+) -> None:
+    monkeypatch.setattr(history, "_artifact_store", lambda: LocalVersionedArtifactStore(tmp_path / "history"))
+    db_session.add(_companhia())
+    db_session.commit()
+
+    assert (
+        sincronizar_vlmo(
+            db_session,
+            2025,
+            downloader=lambda _: _build_zip(protocolo=protocolo, link_download="http://vlmo/inicial"),
+        )["status"]
+        == "sucesso"
+    )
+    assert (
+        sincronizar_vlmo(
+            db_session,
+            2025,
+            downloader=lambda _: _build_zip(protocolo=protocolo, link_download="http://vlmo/alterado"),
+        )["status"]
+        == "sucesso"
+    )
+
+    versions = list(
+        db_session.scalars(
+            select(IngestionHistoryVersion)
+            .where(IngestionHistoryVersion.tipo_fonte == "vlmo", IngestionHistoryVersion.row_kind == "vlmo_documento")
+            .order_by(IngestionHistoryVersion.created_at.asc())
+        )
+    )
+    assert len(versions) == 2
+    base, current = versions
+    assert current.identity_strategy == "natural_key_or_content_hash_multiset"
+    changes = history.iter_history_changes(
+        db_session,
+        str(current.id),
+        current.membro,
+        base_version_id=str(base.id),
+    )
+    assert {item["change_type"] for item in changes["items"]} == expected_change_types
+    if protocolo:
+        assert changes["items"][0]["natural_key"] == {"protocolo_entrega": protocolo, "versao": 1}
+        assert changes["items"][0]["fields"] == {
+            "link_download": {"before": "http://vlmo/inicial", "after": "http://vlmo/alterado"}
+        }

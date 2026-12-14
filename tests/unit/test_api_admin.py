@@ -425,6 +425,451 @@ def test_admin_dashboard_quarentena_alteracoes(client: TestClient, db_session: S
     assert resposta_alteracoes.json()["paginacao"]["total"] == 1
 
 
+def test_ingestion_history_versions_and_records_contract(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ingestion import history, history_package_api
+
+    version_id = uuid.uuid4()
+    calls: dict[str, Any] = {}
+    version = {
+        "id": str(version_id),
+        "file_id": "cadastro:cad_cia_aberta.csv",
+        "tipo_fonte": "cadastro",
+        "ano": None,
+        "member_name": "cad_cia_aberta.csv",
+        "run_id": str(uuid.uuid4()),
+        "sha256": "a" * 64,
+        "contract_version": "normalized-record-v1",
+        "captured_at": datetime.now(UTC),
+        "parent_version_id": None,
+        "dataset": "cadastro",
+        "row_kind": "companhia",
+        "status": "published",
+        "is_base_snapshot": True,
+        "coverage": {"status": "complete", "complete": True, "reason": None},
+        "counts": {"records": 1, "inserted": 1, "removed": 0, "updated": 0, "unchanged": 0},
+    }
+
+    def list_versions(db: Session, **kwargs: Any) -> dict[str, Any]:
+        calls["versions"] = kwargs
+        return {"items": [version], "next_cursor": "next", "total": 1}
+
+    def get_version(db: Session, candidate_id: str) -> dict[str, Any] | None:
+        calls["version_id"] = candidate_id
+        return version if candidate_id == str(version_id) else None
+
+    def list_records(db: Session, candidate_id: str, member_name: str, **kwargs: Any) -> dict[str, Any]:
+        calls["records"] = {"member_name": member_name, **kwargs}
+        return {
+            "items": [
+                {
+                    "identity_hash": "private-hash",
+                    "content_hash": "private-content-hash",
+                    "occurrence": 0,
+                    "natural_key": {"codigo_cvm": "12345"},
+                    "values": {"denominacao_social": "Teste S.A."},
+                }
+            ],
+            "next_cursor": None,
+            "total": 1,
+        }
+
+    monkeypatch.setattr(history_package_api, "list_history_resources", list_versions)
+    monkeypatch.setattr(history, "get_history_version", get_version)
+    monkeypatch.setattr(
+        history_package_api,
+        "get_history_resource",
+        lambda db, candidate_id: {"resource_type": "member", **version}
+        if candidate_id == str(version_id)
+        else None,
+    )
+    monkeypatch.setattr(history, "iter_history_records", list_records)
+
+    response = client.get(
+        "/ingestion/historico/versoes",
+        params={"file_id": version["file_id"], "limit": 25},
+    )
+    assert response.status_code == 200
+    assert response.json()["items"][0]["sha256"] == "a" * 64
+    assert response.json()["items"][0]["dataset"] == "cadastro"
+    assert response.json()["items"][0]["is_base_snapshot"] is True
+    assert response.json()["items"][0]["base_version_id"] is None
+    assert response.json()["total"] == 1
+    assert calls["versions"]["file_id"] == version["file_id"]
+    assert calls["versions"]["limit"] == 25
+
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/registros",
+        params={"key": '{"codigo_cvm":"12345"}'},
+    )
+    assert response.status_code == 200
+    assert response.json()["items"][0]["values"]["denominacao_social"] == "Teste S.A."
+    assert "identity_hash" not in response.json()["items"][0]
+    assert "content_hash" not in response.json()["items"][0]
+    assert response.json()["items"][0]["occurrences"] == 1
+    assert calls["records"]["member_name"] == "cad_cia_aberta.csv"
+    assert calls["records"]["key_filter"] == {"codigo_cvm": "12345"}
+
+    response = client.get(
+        f"/ingestion/historico/versoes/{uuid.uuid4()}/registros",
+    )
+    assert response.status_code == 404
+
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/registros",
+        params={"key": "[]"},
+    )
+    assert response.status_code == 422
+
+
+def test_ingestion_history_records_resolve_package_member_and_projection(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ingestion import history, history_package_api
+
+    package_id = uuid.uuid4()
+    history_version_id = uuid.uuid4()
+    package = {"resource_type": "package", "id": str(package_id)}
+    version = {
+        "id": str(history_version_id),
+        "member_name": "dataset.csv",
+        "row_kind": "normalized",
+        "coverage": {"status": "complete", "complete": True, "reason": None},
+    }
+    monkeypatch.setattr(history_package_api, "get_history_resource", lambda db, candidate_id: package)
+    monkeypatch.setattr(
+        history_package_api,
+        "resolve_package_member_version",
+        lambda db, **kwargs: version,
+    )
+    monkeypatch.setattr(
+        history,
+        "iter_history_records",
+        lambda db, candidate_id, member_name, **kwargs: {"items": [], "next_cursor": None, "total": 0},
+    )
+
+    missing_member = client.get(f"/ingestion/historico/versoes/{package_id}/registros")
+    assert missing_member.status_code == 422
+    assert missing_member.json()["detail"] == "member_name_obrigatorio"
+
+    response = client.get(
+        f"/ingestion/historico/versoes/{package_id}/registros",
+        params={"member_name": "dataset.csv", "row_kind": "normalized"},
+    )
+    assert response.status_code == 200
+    assert response.json()["version_id"] == str(package_id)
+    assert response.json()["history_version_id"] == str(history_version_id)
+
+
+def test_ingestion_history_changes_without_member_returns_package_structure(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ingestion import history_package_api
+
+    package_id = uuid.uuid4()
+    package = {"resource_type": "package", "id": str(package_id)}
+    monkeypatch.setattr(history_package_api, "get_history_resource", lambda db, candidate_id: package)
+    monkeypatch.setattr(
+        history_package_api,
+        "iter_history_package_changes",
+        lambda db, candidate_id, **kwargs: {
+            "version_id": candidate_id,
+            "base_version_id": str(uuid.uuid4()),
+            "coverage": {"status": "complete", "complete": True, "reason": None},
+            "summary": {"added": 1, "removed": 0, "updated": 0, "unchanged": 0},
+            "items": [
+                {
+                    "change_type": "added",
+                    "member_name": "new.csv",
+                    "previous": None,
+                    "current": {
+                        "member_name": "new.csv",
+                        "sha256": "a" * 64,
+                        "size_bytes": 10,
+                        "header": ["id"],
+                        "status": "captured",
+                        "coverage_status": "complete",
+                        "history_version_ids": [],
+                    },
+                }
+            ],
+            "next_cursor": None,
+            "total": 1,
+        },
+    )
+
+    response = client.get(f"/ingestion/historico/versoes/{package_id}/alteracoes")
+    assert response.status_code == 200
+    assert response.json()["resource_type"] == "package"
+    assert response.json()["items"][0]["member_name"] == "new.csv"
+
+
+def test_ingestion_history_changes_maps_before_after_fields(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ingestion import history, history_package_api
+
+    version_id = uuid.uuid4()
+    version = {
+        "id": str(version_id),
+        "file_id": "dfp:2024:dfp_cia_aberta_2024.zip",
+        "tipo_fonte": "dfp",
+        "ano": 2024,
+        "member_name": "dfp_cia_aberta_DRE_ind_2024.csv",
+        "run_id": str(uuid.uuid4()),
+        "sha256": "b" * 64,
+        "contract_version": "normalized-record-v1",
+        "captured_at": datetime.now(UTC),
+        "parent_version_id": str(uuid.uuid4()),
+        "coverage": {"status": "complete", "complete": True, "reason": None},
+        "counts": {"records": 1, "inserted": 0, "removed": 0, "updated": 1, "unchanged": 0},
+    }
+    monkeypatch.setattr(history_package_api, "get_history_resource", lambda db, candidate_id: {"resource_type": "member", **version})
+    calls: dict[str, Any] = {}
+
+    def list_changes(db: Session, candidate_id: str, member_name: str, **kwargs: Any) -> dict[str, Any]:
+        calls.update(kwargs)
+        if kwargs.get("change_type") == "inserted":
+            item = SimpleNamespace(
+                change_type="inserted",
+                natural_key={"codigo_conta": "3.01"},
+                before=None,
+                after={"valor": "12.00"},
+                fields={},
+            )
+        elif kwargs.get("change_type") == "variants_changed":
+            item = SimpleNamespace(
+                change_type="variants_changed",
+                natural_key={"codigo_conta": "3.01"},
+                before=[{"valor": "10.00"}],
+                after=[{"valor": "12.00"}],
+                fields={},
+            )
+        else:
+            item = SimpleNamespace(
+                change_type="updated",
+                natural_key={"codigo_conta": "3.01"},
+                before={"valor": "10.00"},
+                after={"valor": "12.00"},
+                fields={"valor": {"before": "10.00", "after": "12.00"}},
+            )
+        return {
+            "items": [
+                item
+            ],
+            "next_cursor": None,
+            "total": 1,
+        }
+
+    monkeypatch.setattr(history, "iter_history_changes", list_changes)
+
+    response = client.get(f"/ingestion/historico/versoes/{version_id}/alteracoes")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["items"][0]["previous"] == {"valor": "10.00"}
+    assert payload["items"][0]["current"] == {"valor": "12.00"}
+    assert payload["items"][0]["changed_fields"] == [
+        {"path": "valor", "previous": "10.00", "current": "12.00"}
+    ]
+    assert payload["summary"]["updated"] == 1
+
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/alteracoes",
+        params={"change_type": "added"},
+    )
+    assert response.status_code == 200
+    assert response.json()["items"][0]["change_type"] == "added"
+    assert calls["change_type"] == "inserted"
+
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/alteracoes",
+        params={"change_type": "variants_changed"},
+    )
+    assert response.status_code == 200
+    assert response.json()["items"][0]["previous"] == [{"valor": "10.00"}]
+    assert response.json()["items"][0]["current"] == [{"valor": "12.00"}]
+
+
+def test_ingestion_history_openapi_and_error_mapping(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ingestion import history, history_package_api
+
+    openapi = client.get("/openapi.json").json()
+    paths = openapi["paths"]
+    versions_route = paths["/ingestion/historico/versoes"]["get"]
+    records_route = paths["/ingestion/historico/versoes/{version_id}/registros"]["get"]
+    changes_route = paths["/ingestion/historico/versoes/{version_id}/alteracoes"]["get"]
+    assert versions_route["operationId"] == "listarVersoesHistoricasIngestionAdmin"
+    assert "linha_origem" in records_route["description"]
+    assert "nao participam da comparacao" in records_route["description"]
+    assert "/ingestion/historico/pacotes" in paths
+    assert "/ingestion/historico/pacotes/{package_version_id}" in paths
+    assert "items" in openapi["components"]["schemas"]["IngestionHistoryResourcePage"]["properties"]
+    assert "/ingestion/historico/pacotes/{package_version_id}/alteracoes" in paths
+    history_reference = openapi["components"]["schemas"]["IngestionHistoryReference"]["properties"]
+    assert {"resource_type", "id", "href", "coverage_status", "coverage_complete"}.issubset(history_reference)
+    assert "history_references" in openapi["components"]["schemas"]["IngestionRunResumo"]["properties"]
+    assert "history_references" in openapi["components"]["schemas"]["IngestionRunMemberResumo"]["properties"]
+    assert "history_references" in openapi["components"]["schemas"]["IngestionLogicalFileDetalhe"]["properties"]
+    change_types = openapi["components"]["schemas"]["IngestionHistoryChange"]["properties"]["change_type"]["enum"]
+    assert change_types == ["added", "removed", "updated", "variants_changed"]
+    field_change = openapi["components"]["schemas"]["IngestionHistoryFieldChange"]["properties"]
+    assert "$missing" in field_change["previous"]["description"]
+    assert "$missing" in field_change["current"]["description"]
+    assert {"404", "409", "422", "503"}.issubset(changes_route["responses"])
+
+    def invalid_filter(db: Session, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("file_id_invalido")
+
+    monkeypatch.setattr(history_package_api, "list_history_resources", invalid_filter)
+    response = client.get("/ingestion/historico/versoes", params={"file_id": "invalid"})
+    assert response.status_code == 422
+    assert response.json()["detail"] == "file_id_invalido"
+
+    version_id = uuid.uuid4()
+    monkeypatch.setattr(
+        history_package_api,
+        "get_history_resource",
+        lambda db, candidate_id: {
+            "resource_type": "member",
+            "id": str(version_id),
+            "member_name": "dataset.csv",
+            "parent_version_id": str(uuid.uuid4()),
+            "coverage": {"status": "complete", "complete": True, "reason": None},
+            "counts": {},
+        },
+    )
+
+    def missing_base(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("base_historica_ausente")
+
+    monkeypatch.setattr(history, "iter_history_changes", missing_base)
+    response = client.get(f"/ingestion/historico/versoes/{version_id}/alteracoes")
+    assert response.status_code == 409
+    assert response.json()["detail"] == "base_historica_ausente"
+
+    def artifact_unavailable(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("artifact unavailable")
+
+    monkeypatch.setattr(history, "iter_history_changes", artifact_unavailable)
+    response = client.get(f"/ingestion/historico/versoes/{version_id}/alteracoes")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "artifact_store_indisponivel"
+
+    def invalid_artifact_checksum(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("history_artifact_checksum_invalid_or_missing")
+
+    monkeypatch.setattr(history, "iter_history_changes", invalid_artifact_checksum)
+    response = client.get(f"/ingestion/historico/versoes/{version_id}/alteracoes")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "artifact_historico_invalido"
+
+    def invalid_cursor(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("cursor_historico_invalido")
+
+    monkeypatch.setattr(history, "iter_history_changes", invalid_cursor)
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/alteracoes",
+        params={"cursor": "malformed"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "cursor_historico_invalido"
+
+    def incompatible_base(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("versoes_incompativeis")
+
+    monkeypatch.setattr(history, "iter_history_changes", incompatible_base)
+    response = client.get(
+        f"/ingestion/historico/versoes/{version_id}/alteracoes",
+        params={"base_version_id": str(uuid.uuid4())},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "versoes_incompativeis"
+
+    def unavailable_member_records(db: Session, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise OSError("history storage offline")
+
+    monkeypatch.setattr(history, "iter_history_records", unavailable_member_records)
+    response = client.get(f"/ingestion/historico/versoes/{version_id}/registros")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "artifact_store_indisponivel"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/ingestion/historico/versoes",
+        f"/ingestion/historico/versoes/{uuid.UUID(int=1)}",
+        f"/ingestion/historico/versoes/{uuid.UUID(int=1)}/registros",
+        f"/ingestion/historico/versoes/{uuid.UUID(int=1)}/alteracoes",
+        "/ingestion/historico/pacotes",
+        f"/ingestion/historico/pacotes/{uuid.UUID(int=1)}",
+        f"/ingestion/historico/pacotes/{uuid.UUID(int=1)}/alteracoes",
+    ],
+)
+def test_ingestion_history_routes_reject_invalid_bearer_token(client: TestClient, path: str) -> None:
+    response = client.get(path, headers={"Authorization": "Bearer invalid-token"})
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Token de acesso invalido."
+
+
+def test_history_package_routes_map_cursor_and_incompatible_base_errors(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.ingestion import history_package_api
+
+    package_id = uuid.uuid4()
+
+    def invalid_cursor(db: Session, candidate_id: str, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("cursor_historico_invalido")
+
+    monkeypatch.setattr(history_package_api, "iter_history_package_changes", invalid_cursor)
+    response = client.get(
+        f"/ingestion/historico/pacotes/{package_id}/alteracoes",
+        params={"cursor": "malformed"},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == "cursor_historico_invalido"
+
+    def incompatible_base(db: Session, candidate_id: str, **kwargs: Any) -> dict[str, Any]:
+        raise ValueError("versoes_incompativeis")
+
+    monkeypatch.setattr(history_package_api, "iter_history_package_changes", incompatible_base)
+    response = client.get(
+        f"/ingestion/historico/pacotes/{package_id}/alteracoes",
+        params={"base_version_id": str(uuid.uuid4())},
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == "versoes_incompativeis"
+
+
+def test_ingestion_history_field_mapping_preserves_missing_vs_null() -> None:
+    from app.api.routers.admin import _history_change_response
+
+    response = _history_change_response(
+        {
+            "change_type": "updated",
+            "natural_key": {"codigo": "1"},
+            "before": {"valor": "x"},
+            "after": {"valor": "x", "observacao": None},
+            "fields": {"observacao": {"before": {"$missing": True}, "after": None}},
+        }
+    )
+
+    assert response["changed_fields"] == [
+        {"path": "observacao", "previous": {"$missing": True}, "current": None}
+    ]
+
+
 def test_admin_cancelar_sincronizacao_por_execucao(
     client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:

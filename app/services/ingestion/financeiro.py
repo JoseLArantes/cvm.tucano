@@ -4,7 +4,7 @@ import hashlib
 import logging
 import uuid
 from collections import Counter
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any
 
 import httpx
@@ -42,7 +42,7 @@ from app.services.ingestion.lifecycle import (
     resolve_delivery_index_role,
     upsert_artifact_snapshot,
 )
-from app.services.ingestion.normalized_artifacts import NormalizedArtifactWriter
+from app.services.ingestion.normalized_artifacts import NormalizedArtifactWriter, iter_normalized_artifact_rows
 from app.services.ingestion.normalizers import gerar_hash_canonico
 from app.services.ingestion.operational import record_phase_artifact, touch_run_heartbeat
 from app.services.ingestion.quality import enforce_quality_gate
@@ -71,7 +71,11 @@ from app.services.ingestion.staging import (
     update_run_state,
 )
 from app.services.ingestion.summary import build_contadores_quality_summary, build_quality_summary_snapshot
-from app.services.ingestion.typed_staging import clear_financeiro_stage_rows, load_financeiro_artifact_to_stage
+from app.services.ingestion.typed_staging import (
+    _normalize_stage_row,
+    clear_financeiro_stage_rows,
+    load_financeiro_artifact_to_stage,
+)
 from app.services.ingestion.validation import (
     DiskBackedDuplicateClassifier,
     build_natural_key,
@@ -1204,6 +1208,93 @@ def _promote_financeiro_member_from_stage_fallback(
                 )
 
 
+_FINANCEIRO_HISTORY_EXCLUDED_FIELDS = {
+    "id",
+    "companhia_id",
+    "chave_negocio",
+    "arquivo_origem",
+    "ano_origem",
+    "linha_origem",
+    "hash_origem",
+    "criado_em",
+    "sincronizado_em",
+    "alterado_em",
+}
+
+
+def _financeiro_history_values(row_kind: str, dados: dict[str, Any]) -> dict[str, Any]:
+    model, _, _, _ = _financeiro_promotion_spec(row_kind)
+    model_columns = set(model.__table__.columns.keys())
+    return {
+        key: value
+        for key, value in dados.items()
+        if key in model_columns and key not in _FINANCEIRO_HISTORY_EXCLUDED_FIELDS
+    }
+
+
+def _financeiro_history_key_fn(row_kind: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def natural_key(values: dict[str, Any]) -> dict[str, Any]:
+        return build_natural_key(row_kind, values)
+
+    return natural_key
+
+
+def _capture_financeiro_member_history(
+    db: Session,
+    *,
+    run: IngestionRun,
+    member: IngestionFileMember,
+    prefixo: str,
+    ano: int,
+    normalized_artifacts: dict[str, dict[str, Any]],
+    complete: bool,
+    coverage_message: str | None = None,
+) -> None:
+    from app.services.ingestion.history import HistoryWriter
+
+    dataset = dataset_por_member_name(prefixo, member.member_name, ano)
+    if dataset is None or dataset.row_kind is None:
+        raise ValueError(f"dataset_financeiro_nao_mapeado_para_historico: {member.member_name}")
+
+    row_kinds = set(normalized_artifacts) or {dataset.row_kind}
+    if row_kinds != {dataset.row_kind}:
+        raise ValueError(
+            f"row_kind_financeiro_incompativel_com_dataset: {member.member_name}: "
+            f"{sorted(row_kinds)} != {dataset.row_kind}"
+        )
+
+    row_kind = dataset.row_kind
+    artifact = normalized_artifacts.get(row_kind)
+    history_writer = HistoryWriter(
+        db,
+        run=run,
+        member_name=member.member_name,
+        row_kind=row_kind,
+        source_sha256=member.member_sha256,
+        contract_version="financial-normalized-v1",
+        natural_key_fn=_financeiro_history_key_fn(row_kind),
+    )
+    try:
+        if artifact is not None:
+            batch: list[dict[str, Any]] = []
+            for artifact_row in iter_normalized_artifact_rows(artifact_uri=str(artifact["uri"])):
+                typed_row = _normalize_stage_row(
+                    ingestion_run_id=run.id,
+                    ingestion_file_member_id=member.id,
+                    artifact_uri=str(artifact["uri"]),
+                    row=artifact_row,
+                )
+                batch.append(_financeiro_history_values(row_kind, typed_row))
+                if len(batch) >= 1000:
+                    history_writer.write_rows(batch)
+                    batch.clear()
+            if batch:
+                history_writer.write_rows(batch)
+        history_writer.finalize(complete=complete, coverage_message=coverage_message)
+    finally:
+        history_writer.close()
+
+
 def _process_financeiro_rows(
     db: Session,
     *,
@@ -1238,6 +1329,7 @@ def _process_financeiro_rows(
     )
 
     for member, rows in ordered_members:
+        member_rejected_before = contadores["rejeitados"]
         schema_result = validate_member_header(rows[0].row_kind if rows else "desconhecido", member.header)
         update_member_schema_validation(member, result=schema_result)
         if schema_result.status == "invalid":
@@ -1246,6 +1338,13 @@ def _process_financeiro_rows(
             contadores["rejeitados"] += member.row_count
             continue
 
+        from app.services.ingestion.history import HistoryWriter
+
+        dataset = dataset_por_member_name(prefixo, member.member_name, ano)
+        if dataset is None:
+            raise ValueError(f"dataset_financeiro_nao_mapeado_para_historico: {member.member_name}")
+        history_writers: dict[str, HistoryWriter] = {}
+        history_batches: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             contadores["lidas"] += 1
             try:
@@ -1378,6 +1477,24 @@ def _process_financeiro_rows(
                 normalized_data=dados,
                 natural_key=natural_key,
             )
+            history_writer = history_writers.get(row_kind)
+            if history_writer is None:
+                history_writer = HistoryWriter(
+                    db,
+                    run=run,
+                    member_name=member.member_name,
+                    row_kind=row_kind,
+                    source_sha256=member.member_sha256,
+                    contract_version="financial-normalized-v1",
+                    natural_key_fn=_financeiro_history_key_fn(row_kind),
+                )
+                history_writers[row_kind] = history_writer
+                history_batches[row_kind] = []
+            history_batch = history_batches[row_kind]
+            history_batch.append(_financeiro_history_values(row_kind, dados))
+            if len(history_batch) >= 1000:
+                history_writer.write_rows(history_batch)
+                history_batch.clear()
             if promote_enabled:
                 _promote_financeiro_row(
                     db,
@@ -1408,6 +1525,20 @@ def _process_financeiro_rows(
                 )
                 _atualizar_execucao(execucao, contadores)
                 db.commit()
+
+        for row_kind, history_writer in history_writers.items():
+            batch = history_batches[row_kind]
+            if batch:
+                history_writer.write_rows(batch)
+            history_writer.finalize(
+                complete=contadores["rejeitados"] == member_rejected_before,
+                coverage_message=(
+                    None
+                    if contadores["rejeitados"] == member_rejected_before
+                    else "Linhas rejeitadas impedem provar cobertura completa deste membro."
+                ),
+            )
+            history_writer.close()
 
     update_run_state(run, phase="promote", quality_summary=build_contadores_quality_summary(contadores))
     return contadores
@@ -1507,6 +1638,11 @@ def process_financeiro_member_direct_from_disk(
     quality_counters.setdefault("typed_stage_rows_purged", 0)
     quality_counters.setdefault("typed_stage_copy_loads", 0)
 
+    dataset = dataset_por_member_name(prefixo, member_name, ano)
+    if dataset is None or dataset.row_kind is None or dataset.row_kind != row_kind:
+        raise ValueError(f"dataset_financeiro_nao_mapeado_para_historico: {member_name}")
+    rejected_before_member = contadores["rejeitados"]
+
     update_run_state(run, status="em_execucao", phase="profile")
     header, row_iter, encoding = iter_csv_rows_from_disk(file_path, encoding, delimiter=delimiter)
     member = register_member(
@@ -1530,6 +1666,8 @@ def process_financeiro_member_direct_from_disk(
     member_id = member.id
     normalized_writers: dict[str, NormalizedArtifactWriter] = {}
     current_row_kinds_by_model: dict[type[Any], set[str]] = {}
+    expected_model, _, _, _ = _financeiro_promotion_spec(dataset.row_kind)
+    current_row_kinds_by_model.setdefault(expected_model, set()).add(dataset.row_kind)
     total_rows = 0
     reconciled_deleted = 0
 
@@ -1557,6 +1695,16 @@ def process_financeiro_member_direct_from_disk(
             )
         member.row_count = total_rows
         contadores["members_invalid_schema"] = contadores.get("members_invalid_schema", 0) + 1
+        _capture_financeiro_member_history(
+            db,
+            run=run,
+            member=member,
+            prefixo=prefixo,
+            ano=ano,
+            normalized_artifacts={},
+            complete=False,
+            coverage_message=schema_result.reason_code or "Schema invalido impede provar cobertura completa.",
+        )
         update_run_state(
             run,
             phase="complete",
@@ -1772,6 +1920,10 @@ def process_financeiro_member_direct_from_disk(
 
         duplicate_classifier.close()
         normalized_artifacts = {kind: writer.close() for kind, writer in normalized_writers.items()}
+    member.row_count = total_rows
+    member_coverage_complete = (
+        total_rows > 0 and bool(normalized_artifacts) and contadores["rejeitados"] == rejected_before_member
+    )
     for artifact in normalized_artifacts.values():
         record_phase_artifact(db, run_id=run_id, direction="output", artifact=artifact)
 
@@ -1819,9 +1971,34 @@ def process_financeiro_member_direct_from_disk(
             typed_stage_rows_loaded_raw if isinstance(typed_stage_rows_loaded_raw, int) else 0
         )
 
-    if promote_enabled and reconcile_required:
+    if promote_enabled and reconcile_required and member_coverage_complete:
         update_run_state(run, phase="reconcile")
         db.commit()
+
+    _capture_financeiro_member_history(
+        db,
+        run=run,
+        member=member,
+        prefixo=prefixo,
+        ano=ano,
+        normalized_artifacts=normalized_artifacts,
+        complete=member_coverage_complete,
+        coverage_message=(
+            None
+            if member_coverage_complete
+            else (
+                "Arquivo vazio nao comprova cobertura completa deste membro."
+                if total_rows == 0
+                else (
+                    "Nenhuma linha valida foi normalizada para este membro."
+                    if not normalized_artifacts
+                    else "Linhas rejeitadas impedem provar cobertura completa deste membro."
+                )
+            )
+        ),
+    )
+
+    if promote_enabled and reconcile_required and member_coverage_complete:
         for model, row_kinds in current_row_kinds_by_model.items():
             normalized_artifact_uri = None
             for current_row_kind in sorted(row_kinds):
@@ -1838,6 +2015,7 @@ def process_financeiro_member_direct_from_disk(
                 ano_origem=ano,
                 row_kinds=row_kinds,
                 normalized_artifact_uri=normalized_artifact_uri,
+                use_typed_staging=True,
             )
         contadores["reconciled_deleted"] = contadores.get("reconciled_deleted", 0) + reconciled_deleted
 
@@ -1933,13 +2111,17 @@ def _process_financeiro_member(
     quality_counters.setdefault("typed_stage_rows_purged", 0)
     quality_counters.setdefault("typed_stage_copy_loads", 0)
     typed_staging_enabled = get_settings().ingestion_financeiro_typed_staging_enabled
+    dataset = dataset_por_member_name(prefixo, member.member_name, ano)
+    if dataset is None or dataset.row_kind is None:
+        raise ValueError(f"dataset_financeiro_nao_mapeado_para_historico: {member.member_name}")
+    rejected_before_member = contadores["rejeitados"]
     member_row_kind = db.scalar(
         select(IngestionRow.row_kind)
         .where(IngestionRow.ingestion_file_member_id == member.id)
         .order_by(IngestionRow.linha_origem.asc())
         .limit(1)
-    )
-    schema_result = validate_member_header(member_row_kind or "desconhecido", member.header)
+    ) or dataset.row_kind
+    schema_result = validate_member_header(member_row_kind, member.header)
     update_member_schema_validation(member, result=schema_result)
     db.commit()
 
@@ -1953,6 +2135,16 @@ def _process_financeiro_member(
         contadores["rejeitados"] += member.row_count
         assert isinstance(reason_counts, Counter)
         reason_counts[schema_result.reason_code or "schema_inesperado"] += member.row_count
+        _capture_financeiro_member_history(
+            db,
+            run=run,
+            member=member,
+            prefixo=prefixo,
+            ano=ano,
+            normalized_artifacts={},
+            complete=False,
+            coverage_message=schema_result.reason_code or "Schema invalido impede provar cobertura completa.",
+        )
         execucao_atual = db.get(ExecucaoSincronizacao, execucao_id)
         run_atual = db.get(IngestionRun, run_id)
         if execucao_atual is not None and run_atual is not None:
@@ -2218,11 +2410,6 @@ def _process_financeiro_member(
                 contadores=contadores,
                 chunk_size=chunk_size,
             )
-        purged_rows = clear_financeiro_stage_rows(db, ingestion_file_member_id=member.id)
-        typed_stage_rows_purged = quality_counters.get("typed_stage_rows_purged", 0)
-        quality_counters["typed_stage_rows_purged"] = (
-            (typed_stage_rows_purged if isinstance(typed_stage_rows_purged, int) else 0) + purged_rows
-        )
     for artifact in normalized_artifacts.values():
         record_phase_artifact(
             db,
@@ -2232,7 +2419,6 @@ def _process_financeiro_member(
         )
 
     artifact_snapshot = db.scalar(select(SourceArtifactSnapshot).where(SourceArtifactSnapshot.ingestion_run_id == run_id))
-    dataset = dataset_por_member_name(tipo_formulario, member.member_name, ano)
     raw_artifact = None
     delivery_rows: list[dict[str, Any]] = []
     if member_artifact_exists(execution_id=str(execucao_id), member_name=member.member_name):
@@ -2265,7 +2451,35 @@ def _process_financeiro_member(
             normalized_artifact=normalized_artifact,
         )
 
-    if promote_enabled and reconcile_required:
+    member_coverage_complete = (
+        member.row_count > 0
+        and bool(normalized_artifacts)
+        and contadores["rejeitados"] == rejected_before_member
+    )
+    _capture_financeiro_member_history(
+        db,
+        run=run,
+        member=member,
+        prefixo=prefixo,
+        ano=ano,
+        normalized_artifacts=normalized_artifacts,
+        complete=member_coverage_complete,
+        coverage_message=(
+            None
+            if member_coverage_complete
+            else (
+                "Arquivo vazio nao comprova cobertura completa deste membro."
+                if member.row_count == 0
+                else (
+                    "Nenhuma linha valida foi normalizada para este membro."
+                    if not normalized_artifacts
+                    else "Linhas rejeitadas impedem provar cobertura completa deste membro."
+                )
+            )
+        ),
+    )
+
+    if promote_enabled and reconcile_required and member_coverage_complete:
         for model, row_kinds in current_row_kinds_by_model.items():
             normalized_artifact_uri = None
             for row_kind in sorted(row_kinds):
@@ -2282,8 +2496,16 @@ def _process_financeiro_member(
                 ano_origem=ano,
                 row_kinds=row_kinds,
                 normalized_artifact_uri=normalized_artifact_uri,
+                use_typed_staging=settings.ingestion_financeiro_typed_staging_enabled,
             )
         contadores["reconciled_deleted"] = contadores.get("reconciled_deleted", 0) + reconciled_deleted
+
+    if get_settings().ingestion_financeiro_typed_staging_enabled:
+        purged_rows = clear_financeiro_stage_rows(db, ingestion_file_member_id=member.id)
+        typed_stage_rows_purged = quality_counters.get("typed_stage_rows_purged", 0)
+        quality_counters["typed_stage_rows_purged"] = (
+            (typed_stage_rows_purged if isinstance(typed_stage_rows_purged, int) else 0) + purged_rows
+        )
 
     execucao_atual = db.get(ExecucaoSincronizacao, execucao_id)
     run_atual = db.get(IngestionRun, run_id)
@@ -2396,6 +2618,16 @@ def _sincronizar_financeiro(
     )
     db.commit()
     db.refresh(run)
+    member_map, required_members = map_financeiro_members(prefixo, ano)
+    from app.services.ingestion.history import has_complete_member_history
+
+    history_baseline_complete = has_complete_member_history(
+        db,
+        tipo_fonte=prefixo,
+        ano=ano,
+        member_names=required_members,
+        row_kind="raw_csv",
+    )
 
     try:
         remote_probe = (
@@ -2410,7 +2642,7 @@ def _sincronizar_financeiro(
             )
         )
         update_run_state(run, phase="acquire", remote_probe=remote_probe)
-        if remote_probe.get("decision") == "unchanged" and not force_reimport:
+        if remote_probe.get("decision") == "unchanged" and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -2457,7 +2689,7 @@ def _sincronizar_financeiro(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        if anterior is not None and not force_reimport:
+        if anterior is not None and not force_reimport and history_baseline_complete:
             upsert_artifact_snapshot(
                 db,
                 run=run,
@@ -2480,7 +2712,6 @@ def _sincronizar_financeiro(
             db.commit()
             return {"execucao_id": str(execucao.id), "status": "sem_alteracao"}
 
-        member_map, required_members = map_financeiro_members(prefixo, ano)
         ingestion_file = register_file(
             db,
             ingestion_run=run,

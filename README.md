@@ -160,6 +160,7 @@ Observações:
 - Redis: `7` no Compose local
 - Imagem base Docker: `python:3.12-slim`
 - API do chart Helm: `v2`
+- Fuso horário dos workloads Kubernetes: `America/Sao_Paulo`
 
 </details>
 

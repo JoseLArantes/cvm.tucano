@@ -775,7 +775,7 @@ def test_reconcile_stale_reconciles_desynced_run_when_execucao_already_terminal(
     assert desynced_run.finished_at is not None
 
 
-def test_pre_processar_sincronizacao_zip_idempotent_on_parent_rerun(
+def test_pre_processar_sincronizacao_zip_reprocesses_members_without_complete_history(
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
@@ -783,6 +783,7 @@ def test_pre_processar_sincronizacao_zip_idempotent_on_parent_rerun(
     settings = get_settings()
     monkeypatch.setattr("app.worker.tasks.SessionLocal", lambda: db_session)
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "ingestion_history_enabled_sources", "itr")
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zip_file:
@@ -861,7 +862,60 @@ def test_pre_processar_sincronizacao_zip_idempotent_on_parent_rerun(
     )
     assert len(children_2) == 2
     by_name = {c.arquivo: c for c in children_2}
-    assert by_name["itr_cia_aberta_2019.csv"].status == "sucesso"
+    assert by_name["itr_cia_aberta_2019.csv"].status == "aguardando_ingestao"
     assert by_name["itr_cia_aberta_DRE_ind_2019.csv"].status == "aguardando_ingestao"
     assert by_name["itr_cia_aberta_DRE_ind_2019.csv"].mensagem_erro is None
+
+
+def test_pre_processar_zip_keeps_hash_dedup_when_history_capture_is_disabled(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    import hashlib
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "ingestion_history_enabled_sources", "")
+    monkeypatch.setattr("app.worker.tasks.SessionLocal", lambda: db_session)
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        archive.writestr("readme.bin", b"binary attachment")
+    payload = buffer.getvalue()
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    previous_execution = ExecucaoSincronizacao(
+        tipo_execucao="arquivo_zip",
+        tipo_fonte="fca",
+        ano=2025,
+        arquivo="fca_cia_aberta_2025.zip",
+        url="https://dados.cvm.gov.br/dados/fca.zip",
+        hash_arquivo=payload_sha,
+        status="sucesso",
+        iniciada_em=datetime.now(UTC) - timedelta(minutes=1),
+        finalizada_em=datetime.now(UTC),
+    )
+    db_session.add(previous_execution)
+    db_session.commit()
+
+    def fake_download(_url: str, dest_path: str, timeout: float = 300) -> str:
+        del timeout
+        path = os.fspath(dest_path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as file_obj:
+            file_obj.write(payload)
+        return payload_sha
+
+    monkeypatch.setattr("app.services.ingestion.file_manager.download_file_to_disk", fake_download)
+    monkeypatch.setattr(
+        "app.worker.tasks._record_reused_zip_package_observation",
+        lambda *_args, **_kwargs: pytest.fail("History capture is disabled; package history must not gate dedup."),
+    )
+
+    result = pre_processar_sincronizacao_zip(tipo_fonte="fca", ano=2025, task_id="task-fca-same-sha")
+
+    assert result["status"] == "skipped"
+    current_execution = db_session.get(ExecucaoSincronizacao, uuid.UUID(result["execucao_id"]))
+    assert current_execution is not None
+    assert current_execution.status == "skipped"
 

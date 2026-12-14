@@ -108,6 +108,35 @@ def _csv_content(rows: list[dict[str, str]]) -> bytes:
         lines.append(";".join(row.get(column, "") for column in header))
     return ("\n".join(lines) + "\n").encode("latin1")
 
+
+def test_pre_processamento_inalterado_nao_materializa_isin(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, db_session: Session
+) -> None:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    aberta = _csv_content([_row_aberta("08.773.135/0001-00", "25224")])
+    estrangeira = _csv_content([_row_estrangeira("07.857.093/0001-14", "80187")])
+    checksum = hashlib.sha256(
+        f"{hashlib.sha256(aberta).hexdigest()}:{hashlib.sha256(estrangeira).hexdigest()}".encode()
+    ).hexdigest()
+    anterior = ExecucaoSincronizacao(tipo_fonte="cadastro", arquivo="cadastro", url="mock", status="sucesso", hash_arquivo=checksum)
+    nova = ExecucaoSincronizacao(tipo_fonte="cadastro", arquivo="cadastro", url="mock", status="agendada")
+    db_session.add_all([anterior, nova])
+    db_session.commit()
+    chamadas: list[bool] = []
+
+    def materializar(db: Session) -> int:
+        chamadas.append(True)
+        return 0
+
+    monkeypatch.setattr("app.services.ingestion.isin.materializar_isin", materializar)
+    resultado = pre_processar_cadastro(
+        db_session, execucao_id=nova.id,
+        downloader=lambda url: estrangeira if "CIA_ESTRANG" in url else aberta,
+    )
+    assert resultado["status"] == "aguardando_ingestao"
+    assert chamadas == []
+
 def test_two_phase_flow_and_self_healing(monkeypatch: pytest.MonkeyPatch) -> None:
     session = _session()
     settings = get_settings()
@@ -196,13 +225,29 @@ def test_two_phase_flow_and_self_healing(monkeypatch: pytest.MonkeyPatch) -> Non
     session.close()
 
 
+@pytest.mark.parametrize(
+    ("history_mode", "expected_reused_status"),
+    [
+        ("enabled_complete", "skipped"),
+        ("enabled_missing", "aguardando_ingestao"),
+        ("disabled", "skipped"),
+    ],
+)
 def test_pre_processar_zip_reusa_members_bem_sucedidos_de_pai_falhado(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    history_mode: str,
+    expected_reused_status: str,
 ) -> None:
     session = _session()
     settings = get_settings()
     monkeypatch.setattr(settings, "storage_dir", str(tmp_path))
+    history_capture_enabled = history_mode != "disabled"
+    monkeypatch.setattr(
+        settings,
+        "ingestion_history_enabled_sources",
+        "itr" if history_capture_enabled else "",
+    )
     monkeypatch.setattr("app.worker.tasks.SessionLocal", lambda: session)
 
     member_reused = "itr_cia_aberta_DRE_ind_2025.csv"
@@ -242,12 +287,13 @@ def test_pre_processar_zip_reusa_members_bem_sucedidos_de_pai_falhado(
 
     reused_payload = b"A;B\n1;2\n"
     retry_payload = b"A;B\n9;8\n"
+    reused_member_sha = hashlib.sha256(reused_payload).hexdigest()
     register_member(
         session,
         ingestion_file=previous_ingestion_file,
         member_name=member_reused,
         payload=reused_payload,
-        member_sha256=hashlib.sha256(reused_payload).hexdigest(),
+        member_sha256=reused_member_sha,
         member_size_bytes=len(reused_payload),
         header=["A", "B"],
         row_count=1,
@@ -266,6 +312,27 @@ def test_pre_processar_zip_reusa_members_bem_sucedidos_de_pai_falhado(
         encoding="latin1",
         delimiter=";",
     )
+
+    if history_mode == "enabled_complete":
+        from app.services.ingestion import history
+        from app.services.ingestion.versioned_artifact_store import LocalVersionedArtifactStore
+
+        history_store = LocalVersionedArtifactStore(tmp_path / "member-history")
+        monkeypatch.setattr(history, "_artifact_store", lambda: history_store)
+        history_version = history.record_history_rows(
+            session,
+            run=previous_parent_run,
+            member_name=member_reused,
+            row_kind="raw_csv",
+            rows=[
+                {"record_type": "header", "fields": ["A", "B"]},
+                {"record_type": "row", "fields": {"A": "1", "B": "2"}},
+            ],
+            source_sha256=reused_member_sha,
+            contract_version="raw-csv-v1",
+            logical_file=zip_name,
+        )
+        assert history_version is not None
 
     session.add_all(
         [
@@ -322,15 +389,19 @@ def test_pre_processar_zip_reusa_members_bem_sucedidos_de_pai_falhado(
     ).all()
     child_by_file = {item.arquivo: item for item in children}
 
-    assert child_by_file[member_reused].status == "skipped"
+    assert child_by_file[member_reused].status == expected_reused_status
     assert child_by_file[member_retry].status == "aguardando_ingestao"
 
     reused_run = session.query(IngestionRun).filter(
         IngestionRun.execucao_sincronizacao_id == child_by_file[member_reused].id
     ).one()
-    assert reused_run.quality_summary is not None
-    assert reused_run.quality_summary["skip_reason"] == "member_sha256_reused"
-    assert reused_run.quality_summary["reused_from_failed_parent"] is True
+    if expected_reused_status == "skipped":
+        assert reused_run.quality_summary is not None
+        assert reused_run.quality_summary["skip_reason"] == "member_sha256_reused"
+        assert reused_run.quality_summary["reused_from_failed_parent"] is True
+    else:
+        assert reused_run.status == "aguardando_ingestao"
+        assert not (reused_run.quality_summary or {}).get("skip_reason")
 
     new_parent_run = session.query(IngestionRun).filter(
         IngestionRun.execucao_sincronizacao_id == nova_execucao.id

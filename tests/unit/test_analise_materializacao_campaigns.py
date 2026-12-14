@@ -20,7 +20,10 @@ from app.services.analise import (
     claim_materializacao_campanha_chunk,
     claim_materializacao_campanha_chunks,
     classificar_recuperacao_materializacao_campanha,
+    contar_chunks_ativos_global,
     criar_materializacao_campanha,
+    iniciar_chunk_execucao,
+    limite_chunks_ativos_global,
     obter_estado_gate_materializacao,
     pausar_controle_materializacao,
     prewarm_fundamentalista_snapshot,
@@ -48,7 +51,7 @@ def _admit_finalizer(db_session: Session, execution: ExecucaoSincronizacao) -> t
     return str(item.id), "test-reservation"
 
 
-def _companhia(db_session: Session, codigo_cvm: int = 9512, situacao_registro: str = "ATIVO") -> Companhia:
+def _companhia(db_session: Session, codigo_cvm: int = 9512, situacao_registro: str | None = "ATIVO") -> Companhia:
     agora = datetime.now(UTC)
     cia = Companhia(
         cnpj_companhia=f"{codigo_cvm:014d}",
@@ -147,13 +150,16 @@ def test_claim_materializacao_campanha_chunk_marca_itens_como_running(db_session
     assert items[0].chunk_execucao_id == chunk.id
 
 
-def test_criar_materializacao_campanha_exclui_companhias_canceladas_por_padrao(db_session: Session) -> None:
+def test_criar_materializacao_campanha_inclui_somente_companhias_ativas(db_session: Session) -> None:
     _companhia(db_session, codigo_cvm=9512, situacao_registro="ATIVO")
     _companhia(db_session, codigo_cvm=1716, situacao_registro="CANCELADA")
+    _companhia(db_session, codigo_cvm=4319, situacao_registro="SUSPENSA")
+    _companhia(db_session, codigo_cvm=6212, situacao_registro=None)
+    _companhia(db_session, codigo_cvm=7733, situacao_registro="ATIVA")
 
     campanha = criar_materializacao_campanha(
         db_session,
-        codigos_cvm=[9512, 1716],
+        codigos_cvm=[9512, 1716, 4319, 6212, 7733, 9999],
         source="post_ingestion",
     )
 
@@ -168,8 +174,18 @@ def test_criar_materializacao_campanha_exclui_companhias_canceladas_por_padrao(d
     assert campanha.total_items == 2
     assert {item.codigo_cvm for item in itens} == {9512}
     assert campanha.summary is not None
-    assert campanha.summary["selection"]["excluded_cancelled_codigo_cvm_count"] == 1
-    assert campanha.summary["selection"]["incluir_canceladas"] is False
+    selection = campanha.summary["selection"]
+    assert selection["eligible_codigo_cvm_count"] == 1
+    assert selection["excluded_non_active_codigo_cvm_count"] == 5
+    assert selection["excluded_non_active_by_situacao_registro"] == {
+        "ATIVA": 1,
+        "CANCELADA": 1,
+        "SEM_CADASTRO": 1,
+        "SEM_SITUACAO": 1,
+        "SUSPENSA": 1,
+    }
+    assert selection["selection_policy"] == "situacao_registro=ATIVO"
+    assert selection["legacy_incluir_canceladas_ignored"] is False
 
 
 def test_criar_materializacao_campanha_define_invalidated_from_por_execucao_origem(db_session: Session) -> None:
@@ -225,7 +241,7 @@ def test_criar_materializacao_campanha_define_invalidated_from_por_execucao_orig
     assert {item.invalidated_from for item in itens} == {datetime(2026, 3, 10, tzinfo=UTC).date()}
 
 
-def test_criar_materializacao_campanha_pode_incluir_companhias_canceladas_quando_explicito(db_session: Session) -> None:
+def test_criar_materializacao_campanha_ignora_flag_legada_de_inclusao_de_canceladas(db_session: Session) -> None:
     cia = _companhia(db_session, codigo_cvm=1716, situacao_registro="CANCELADA")
     assert cia.codigo_cvm is not None
 
@@ -241,11 +257,11 @@ def test_criar_materializacao_campanha_pode_incluir_companhias_canceladas_quando
         ).all()
     )
 
-    assert campanha.total_items == 2
-    assert {item.codigo_cvm for item in itens} == {cia.codigo_cvm}
+    assert campanha.total_items == 0
+    assert itens == []
     assert campanha.summary is not None
-    assert campanha.summary["selection"]["excluded_cancelled_codigo_cvm_count"] == 0
-    assert campanha.summary["selection"]["incluir_canceladas"] is True
+    assert campanha.summary["selection"]["excluded_non_active_codigo_cvm_count"] == 1
+    assert campanha.summary["selection"]["legacy_incluir_canceladas_ignored"] is True
 
 
 def test_finalizar_sincronizacao_zip_cria_campanha_e_dispara_dispatcher(
@@ -301,9 +317,8 @@ def test_finalizar_sincronizacao_zip_cria_campanha_e_dispara_dispatcher(
 
     captured: dict[str, object] = {}
 
-    def _fake_apply_async(*, countdown: int, queue: str) -> None:
-        captured["countdown"] = countdown
-        captured["queue"] = queue
+    def _fake_apply_async(**kwargs: object) -> None:
+        captured.update(kwargs)
 
     monkeypatch.setattr(worker_tasks.despachar_materializacao_pendente_task, "apply_async", _fake_apply_async)
     monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
@@ -321,7 +336,8 @@ def test_finalizar_sincronizacao_zip_cria_campanha_e_dispara_dispatcher(
     assert campanha.source == "post_ingestion"
     assert campanha.source_execucao_id == execucao.id
     assert captured["countdown"] == 0
-    assert captured["queue"] == "analise_materializacao"
+    assert captured["queue"] == worker_tasks._settings.analise_materializacao_control_queue_name
+    assert captured["expires"] == worker_tasks._settings.analise_materializacao_dedup_window_seconds
 
 
 def test_materializar_analise_campanha_reagenda_sem_consumir_retry_quando_sem_slot(
@@ -375,10 +391,8 @@ def test_materializar_analise_campanha_reagenda_sem_consumir_retry_quando_sem_sl
 
     captured: dict[str, object] = {}
 
-    def _fake_apply_async(*, args: tuple[str], countdown: int, queue: str) -> None:
-        captured["args"] = args
-        captured["countdown"] = countdown
-        captured["queue"] = queue
+    def _fake_apply_async(**kwargs: object) -> None:
+        captured.update(kwargs)
 
     monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
     monkeypatch.setattr(worker_tasks.materializar_analise_campanha_task, "apply_async", _fake_apply_async)
@@ -388,9 +402,10 @@ def test_materializar_analise_campanha_reagenda_sem_consumir_retry_quando_sem_sl
 
     assert resultado["status"] == "waiting_for_slot"
     assert resultado["campanha_id"] == str(campanha_pending.id)
-    assert captured["args"] == (str(campanha_pending.id),)
+    assert captured["args"] == (str(campanha_pending.id), None)
     assert captured["countdown"] == 30
-    assert captured["queue"] == "analise_materializacao"
+    assert captured["queue"] == worker_tasks._settings.analise_materializacao_control_queue_name
+    assert captured["expires"] == worker_tasks._settings.analise_materializacao_dedup_window_seconds
     assert campanha_pending_atualizada is not None
     assert campanha_pending_atualizada.status == "pending"
     assert campanha_pending_atualizada.summary is not None
@@ -668,6 +683,49 @@ def test_materializar_analise_chunk_task_nao_processa_itens_quando_gate_ja_esta_
     assert chunk_atualizado.status == "cancelled"
 
 
+def test_materializar_chunk_pula_companhia_que_deixou_de_estar_ativa(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cia = _companhia(db_session)
+    assert cia.codigo_cvm is not None
+    campanha = criar_materializacao_campanha(
+        db_session,
+        codigos_cvm=[cia.codigo_cvm],
+        source="post_ingestion",
+        chunk_size=1,
+    )
+    claimed = claim_materializacao_campanha_chunk(db_session, campanha.id, chunk_size=1)
+    assert claimed is not None
+    chunk, items = claimed
+    item = items[0]
+
+    cia.situacao_registro = "SUSPENSA"
+    db_session.commit()
+    monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
+
+    resultado = worker_tasks.materializar_analise_chunk_task.run(str(campanha.id), str(chunk.id))
+
+    item_atualizado = db_session.get(AnaliseMaterializacaoCampanhaItem, item.id)
+    chunk_atualizado = db_session.get(AnaliseMaterializacaoChunkExecucao, chunk.id)
+    assert item_atualizado is not None
+    assert item_atualizado.materializacao_execucao_id is not None
+    execucao = db_session.get(AnaliseMaterializacaoExecucao, item_atualizado.materializacao_execucao_id)
+
+    assert resultado["status"] == "processed"
+    assert resultado["skipped_items"] == 1
+    assert resultado["success_items"] == 0
+    assert resultado["failed_items"] == 0
+    assert item_atualizado.status == "skipped"
+    assert item_atualizado.reason == "COMPANY_NOT_ACTIVE"
+    assert execucao is not None
+    assert execucao.summary is not None
+    assert execucao.summary["skipped_reason"] == "COMPANY_NOT_ACTIVE"
+    assert chunk_atualizado is not None
+    assert chunk_atualizado.summary is not None
+    assert chunk_atualizado.summary["skipped_items"] == 1
+
+
 def test_materializar_analise_campanha_enfileira_um_chunk_por_invocacao(
     db_session: Session,
     monkeypatch: pytest.MonkeyPatch,
@@ -766,7 +824,7 @@ def test_finalizar_sincronizacao_zip_nao_enfileira_dispatcher_quando_gate_vermel
 
     called = False
 
-    def _fake_apply_async(*, countdown: int, queue: str) -> None:
+    def _fake_apply_async(**_kwargs: object) -> None:
         nonlocal called
         called = True
 
@@ -861,6 +919,137 @@ def test_materializar_analise_campanha_aguarda_slot_de_chunk_por_campanha(
     assert campanha_atualizada is not None
     assert campanha_atualizada.summary is not None
     assert campanha_atualizada.summary["wait_reason"] == "MAX_ACTIVE_CHUNKS_PER_CAMPAIGN_REACHED"
+
+
+def test_limite_global_de_chunks_e_derivado_da_capacidade_e_compartilhado_entre_campanhas(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = worker_tasks._settings
+    monkeypatch.setattr(settings, "analise_materializacao_max_active_chunks", 0)
+    monkeypatch.setattr(settings, "analise_materializacao_worker_replicas", 1)
+    monkeypatch.setattr(settings, "analise_materializacao_worker_concurrency", 2)
+    monkeypatch.setattr(settings, "analise_materializacao_max_active_campaigns", 3)
+    assert limite_chunks_ativos_global() == 2
+
+    campanhas = []
+    for codigo_cvm in (9512, 9513, 9514):
+        _companhia(db_session, codigo_cvm=codigo_cvm)
+        campanha = criar_materializacao_campanha(
+            db_session,
+            codigos_cvm=[codigo_cvm],
+            source="test_global_window",
+            chunk_size=1,
+        )
+        campanhas.append(campanha)
+
+    primeira = claim_materializacao_campanha_chunks(db_session, campanhas[0].id, chunk_size=1, max_chunks=1)
+    segunda = claim_materializacao_campanha_chunks(db_session, campanhas[1].id, chunk_size=1, max_chunks=1)
+    terceira = claim_materializacao_campanha_chunks(db_session, campanhas[2].id, chunk_size=1, max_chunks=1)
+
+    assert len(primeira) == 1
+    assert len(segunda) == 1
+    assert terceira == []
+    assert contar_chunks_ativos_global(db_session) == 2
+
+
+def test_limite_de_campanhas_ativas_e_verificado_na_transacao_de_reserva(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker_tasks._settings, "analise_materializacao_max_active_chunks", 2)
+    monkeypatch.setattr(worker_tasks._settings, "analise_materializacao_max_active_campaigns", 1)
+    campanhas = []
+    for codigo_cvm in (9512, 9513):
+        _companhia(db_session, codigo_cvm=codigo_cvm)
+        campanhas.append(
+            criar_materializacao_campanha(
+                db_session,
+                codigos_cvm=[codigo_cvm],
+                source="test_campaign_admission_lock",
+                chunk_size=1,
+            )
+        )
+
+    first = claim_materializacao_campanha_chunks(db_session, campanhas[0].id, chunk_size=1, max_chunks=1)
+    second = claim_materializacao_campanha_chunks(db_session, campanhas[1].id, chunk_size=1, max_chunks=1)
+
+    assert len(first) == 1
+    assert second == []
+    assert contar_chunks_ativos_global(db_session) == 1
+
+
+def test_chunk_queued_expirado_e_classificado_como_espera_de_fila(db_session: Session) -> None:
+    companhia = _companhia(db_session, codigo_cvm=9515)
+    assert companhia.codigo_cvm is not None
+    campanha = criar_materializacao_campanha(
+        db_session,
+        codigos_cvm=[companhia.codigo_cvm],
+        source="test_queue_expiry",
+        chunk_size=1,
+    )
+    claimed = claim_materializacao_campanha_chunk(db_session, campanha.id, chunk_size=1)
+    assert claimed is not None
+    chunk, _items = claimed
+    chunk.created_at = datetime.now(UTC) - timedelta(seconds=1200)
+    db_session.commit()
+
+    resultado = recuperar_chunks_materializacao_stale(db_session, chunk_execucao_id=chunk.id)
+    db_session.refresh(chunk)
+
+    assert resultado.recovered_chunks == 1
+    assert chunk.status == "stale"
+    assert chunk.summary is not None
+    assert chunk.summary["reason_code"] == "QUEUE_WAIT_EXPIRED"
+
+
+def test_chunk_so_pode_ser_iniciado_uma_vez(db_session: Session) -> None:
+    companhia = _companhia(db_session, codigo_cvm=9516)
+    assert companhia.codigo_cvm is not None
+    campanha = criar_materializacao_campanha(
+        db_session,
+        codigos_cvm=[companhia.codigo_cvm],
+        source="test_chunk_start",
+        chunk_size=1,
+    )
+    claimed = claim_materializacao_campanha_chunk(db_session, campanha.id, chunk_size=1)
+    assert claimed is not None
+    chunk, _items = claimed
+
+    assert iniciar_chunk_execucao(db_session, chunk, lease_owner="worker-1") is True
+    assert iniciar_chunk_execucao(db_session, chunk, lease_owner="worker-2") is False
+
+
+def test_publicacao_da_orquestracao_coalesce_por_campanha_e_libera_token_em_falha(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker_tasks, "_enfileiramento_materializacao_bloqueado", lambda: (False, "", 0))
+    from app.core.cache import cache
+
+    monkeypatch.setattr(cache, "acquire_lock", lambda _key, ttl: f"owner:{ttl}")
+    publicados: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        worker_tasks.materializar_analise_campanha_task,
+        "apply_async",
+        lambda **kwargs: publicados.append(kwargs),
+    )
+
+    assert worker_tasks._enfileirar_campanha_materializacao("campaign-1") is True
+    assert publicados[0]["args"] == ("campaign-1", "owner:300")
+    assert publicados[0]["queue"] == worker_tasks._settings.analise_materializacao_control_queue_name
+    assert publicados[0]["expires"] == 300
+
+    token_released: list[tuple[str, str]] = []
+    monkeypatch.setattr(cache, "release_lock", lambda key, token: token_released.append((key, token)))
+
+    def _fail_publish(**_kwargs: object) -> None:
+        raise RuntimeError("broker unavailable")
+
+    monkeypatch.setattr(worker_tasks.materializar_analise_campanha_task, "apply_async", _fail_publish)
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        worker_tasks._enfileirar_campanha_materializacao("campaign-2")
+
+    assert token_released == [("analise:materializacao:orquestracao:campaign-2", "owner:300")]
 
 
 def test_recuperar_chunks_materializacao_stale_devolve_itens_para_pending(db_session: Session) -> None:
@@ -1011,10 +1200,8 @@ def test_materializar_analise_campanha_recupera_stale_inline_e_reenfileira(
 
     captured: dict[str, object] = {}
 
-    def _fake_apply_async(*, args: tuple[str], countdown: int, queue: str) -> None:
-        captured["args"] = args
-        captured["countdown"] = countdown
-        captured["queue"] = queue
+    def _fake_apply_async(**kwargs: object) -> None:
+        captured.update(kwargs)
 
     monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
     monkeypatch.setattr(worker_tasks.materializar_analise_campanha_task, "apply_async", _fake_apply_async)
@@ -1028,9 +1215,9 @@ def test_materializar_analise_campanha_recupera_stale_inline_e_reenfileira(
     assert resultado["status"] == "recovered_stale_and_requeued"
     assert resultado["recovered_chunks"] == 1
     assert resultado["recovered_items"] == 1
-    assert captured["args"] == (str(campanha.id),)
+    assert captured["args"] == (str(campanha.id), None)
     assert captured["countdown"] == 0
-    assert captured["queue"] == "analise_materializacao"
+    assert captured["queue"] == worker_tasks._settings.analise_materializacao_control_queue_name
     assert chunk_atualizado is not None
     assert chunk_atualizado.status == "stale"
     assert item_atualizado is not None
@@ -1055,15 +1242,15 @@ def test_reconciliar_materializacao_stale_task_reagenda_campanha(
     claimed = claim_materializacao_campanha_chunk(db_session, campanha.id, chunk_size=1)
     assert claimed is not None
     chunk, _items = claimed
+    chunk.status = "running"
     chunk.lease_expires_at = datetime.now(UTC) - timedelta(seconds=120)
+    chunk.heartbeat_at = datetime.now(UTC) - timedelta(seconds=120)
     db_session.commit()
 
     captured: dict[str, object] = {}
 
-    def _fake_apply_async(*, args: tuple[str], countdown: int, queue: str) -> None:
-        captured["args"] = args
-        captured["countdown"] = countdown
-        captured["queue"] = queue
+    def _fake_apply_async(**kwargs: object) -> None:
+        captured.update(kwargs)
 
     monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
     monkeypatch.setattr(worker_tasks.materializar_analise_campanha_task, "apply_async", _fake_apply_async)
@@ -1072,9 +1259,9 @@ def test_reconciliar_materializacao_stale_task_reagenda_campanha(
 
     assert resultado["status"] == "recovered"
     assert resultado["recovered_chunks"] == 1
-    assert captured["args"] == (str(campanha.id),)
+    assert captured["args"] == (str(campanha.id), None)
     assert captured["countdown"] == 0
-    assert captured["queue"] == "analise_materializacao"
+    assert captured["queue"] == worker_tasks._settings.analise_materializacao_control_queue_name
 
 
 def test_materializar_analise_chunk_reagenda_quando_chunk_ja_foi_recuperado(
@@ -1097,10 +1284,8 @@ def test_materializar_analise_chunk_reagenda_quando_chunk_ja_foi_recuperado(
 
     captured: dict[str, object] = {}
 
-    def _fake_apply_async(*, args: tuple[str], countdown: int, queue: str) -> None:
-        captured["args"] = args
-        captured["countdown"] = countdown
-        captured["queue"] = queue
+    def _fake_apply_async(**kwargs: object) -> None:
+        captured.update(kwargs)
 
     monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
     monkeypatch.setattr(worker_tasks.materializar_analise_campanha_task, "apply_async", _fake_apply_async)
@@ -1109,9 +1294,9 @@ def test_materializar_analise_chunk_reagenda_quando_chunk_ja_foi_recuperado(
 
     assert resultado["status"] == "ignored_chunk"
     assert resultado["chunk_status"] == "stale"
-    assert captured["args"] == (str(campanha.id),)
+    assert captured["args"] == (str(campanha.id), None)
     assert captured["countdown"] == 0
-    assert captured["queue"] == "analise_materializacao"
+    assert captured["queue"] == worker_tasks._settings.analise_materializacao_control_queue_name
 
 
 def test_classificar_recuperacao_materializacao_campanha_detecta_pending_undispatched(db_session: Session) -> None:
@@ -1145,7 +1330,9 @@ def test_reativar_materializacao_campanha_recupera_stale_e_reenfileira(db_sessio
     claimed = claim_materializacao_campanha_chunk(db_session, campanha.id, chunk_size=1)
     assert claimed is not None
     chunk, _items = claimed
+    chunk.status = "running"
     chunk.lease_expires_at = datetime.now(UTC) - timedelta(seconds=120)
+    chunk.heartbeat_at = datetime.now(UTC) - timedelta(seconds=120)
     db_session.commit()
 
     resultado = reativar_materializacao_campanha(db_session, campanha.id)
@@ -1276,10 +1463,8 @@ def test_recuperar_materializacao_pendente_task_reenfileira_campanhas(
     db_session.commit()
     captured: dict[str, object] = {}
 
-    def _fake_apply_async(*, args: tuple[str], countdown: int, queue: str) -> None:
-        captured["args"] = args
-        captured["countdown"] = countdown
-        captured["queue"] = queue
+    def _fake_apply_async(**kwargs: object) -> None:
+        captured.update(kwargs)
 
     monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
     monkeypatch.setattr(worker_tasks.materializar_analise_campanha_task, "apply_async", _fake_apply_async)
@@ -1288,14 +1473,16 @@ def test_recuperar_materializacao_pendente_task_reenfileira_campanhas(
 
     assert resultado["status"] == "triggered"
     assert resultado["reason_code"] == "PENDING_UNDISPATCHED"
-    assert captured["args"] == (str(campanha.id),)
+    assert captured["args"] == (str(campanha.id), None)
     assert captured["countdown"] == 0
-    assert captured["queue"] == "analise_materializacao"
+    assert captured["queue"] == worker_tasks._settings.analise_materializacao_control_queue_name
 
 
 def test_claim_materializacao_campanha_chunks_respeita_chunks_ativos_preexistentes(
     db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(worker_tasks._settings, "analise_materializacao_max_active_chunks", 3)
     _companhia(db_session, codigo_cvm=9512)
     _companhia(db_session, codigo_cvm=9513)
     _companhia(db_session, codigo_cvm=9514)
@@ -1336,6 +1523,7 @@ def test_materializar_analise_campanha_task_enfileira_multiplos_chunks(
         source="manual",
         chunk_size=1,
     )
+    monkeypatch.setattr(worker_tasks._settings, "analise_materializacao_max_active_chunks", 3)
     monkeypatch.setattr(worker_tasks, "SessionLocal", lambda: db_session)
     monkeypatch.setattr(worker_tasks._settings, "analise_materializacao_max_active_chunks_per_campaign", 3)
     enqueued_chunks: list[str] = []

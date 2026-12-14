@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from app.core.config import get_settings
 from app.models.companhia import Companhia
 from app.models.identidade import CompanhiaIdentificador, CompanhiaMercado, CompanhiaRegistroCvm
 from app.models.sincronizacao import ExecucaoSincronizacao
+from app.services.ingestion.cnpj_registry import cnpj_tem_digitos_validos, resolver_cnpj_cadastro
 from app.services.ingestion.dedup import buscar_execucao_hash_existente
 from app.services.ingestion.lifecycle import (
     extract_delivery_rows,
@@ -38,8 +40,60 @@ from app.services.ingestion.source_registry import dataset_por_member_name
 
 ARQUIVO_CADASTRO_ABERTA = "cad_cia_aberta.csv"
 ARQUIVO_CADASTRO_ESTRANGEIRA = "cad_cia_estrang.csv"
+ARQUIVO_LOGICO_CADASTRO = f"{ARQUIVO_CADASTRO_ABERTA}+{ARQUIVO_CADASTRO_ESTRANGEIRA}"
 FONTE_CADASTRO_ABERTA = "cad_cia_aberta"
 FONTE_CADASTRO_ESTRANGEIRA = "cad_cia_estrang"
+_logger = logging.getLogger(__name__)
+_HISTORY_METADATA_FIELDS = {
+    "linha_origem", "arquivo_origem", "ano_origem", "hash_origem", "hash_sem_mercado",
+    "row_fingerprint", "companhia_id",
+}
+
+
+def _cadastro_history_values(row: dict[str, Any]) -> dict[str, Any]:
+    values = {key: value for key, value in row.items() if key not in _HISTORY_METADATA_FIELDS}
+    values["cnpj_companhia_origem"] = row.get("cnpj_companhia_origem", row.get("cnpj_companhia"))
+    values.pop("tipo_mercado", None)
+    return values
+
+
+def _cadastro_history_key(row: dict[str, Any]) -> dict[str, Any]:
+    if row.get("codigo_cvm") is not None:
+        return {
+            "fonte_cadastro": row.get("fonte_cadastro"),
+            "codigo_cvm": row.get("codigo_cvm"),
+        }
+    cnpj_origem = row.get("cnpj_companhia_origem", row.get("cnpj_companhia"))
+    if not cnpj_tem_digitos_validos(cnpj_origem):
+        raise ValueError("cadastro_history_identity_requires_valid_source_cnpj_or_cvm")
+    return {
+        "fonte_cadastro": row.get("fonte_cadastro"),
+        "cnpj_companhia_origem": cnpj_origem,
+    }
+
+
+def _cadastro_history_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, dict[str, tuple[dict[str, Any], set[str]]]] = {}
+    for row in rows:
+        identity_hash = gerar_hash_canonico(_cadastro_history_key(row))
+        values = _cadastro_history_values(row)
+        market = normalizar_tipo_mercado(row.get("tipo_mercado"))
+        variant_hash = gerar_hash_canonico(values)
+        variants = grouped.setdefault(identity_hash, {})
+        variant = variants.get(variant_hash)
+        if variant is None:
+            variant = (values, set())
+            variants[variant_hash] = variant
+        if market:
+            variant[1].add(market)
+
+    history_rows: list[dict[str, Any]] = []
+    for identity_hash in sorted(grouped):
+        for variant_hash in sorted(grouped[identity_hash]):
+            values, markets = grouped[identity_hash][variant_hash]
+            history_rows.append({**values, "tipos_mercado": sorted(markets)})
+    return history_rows
+
 
 _CAMPOS_NEGOCIO_REGISTRO_CVM = (
     "denominacao_social",
@@ -64,6 +118,7 @@ _CAMPOS_NEGOCIO_REGISTRO_CVM = (
 )
 
 _CAMPOS_NEGOCIO_COMPANHIA = (
+    "cnpj_companhia",
     "codigo_cvm",
     "denominacao_social",
     "denominacao_comercial",
@@ -157,22 +212,31 @@ def normalizar_linha_cadastro_aberta(
     linha_origem: int,
     arquivo_origem: str = ARQUIVO_CADASTRO_ABERTA,
 ) -> CadastroNormalizationResult:
-    cnpj_companhia = normalizar_cnpj_opcional(row.get("CNPJ_CIA"))
     codigo_cvm = normalizar_codigo_cvm(row.get("CD_CVM"))
     denominacao_social = normalizar_texto(row.get("DENOM_SOCIAL"))
+    resolucao_cnpj = resolver_cnpj_cadastro(
+        row.get("CNPJ_CIA"),
+        arquivo_origem=arquivo_origem,
+        linha_origem=linha_origem,
+        codigo_cvm=codigo_cvm,
+        denominacao_social=denominacao_social,
+    )
+    cnpj_companhia = resolucao_cnpj.cnpj_canonico
+    diagnostico_cnpj = resolucao_cnpj.diagnostico
+    detalhes = {"diagnostico_cnpj": diagnostico_cnpj} if diagnostico_cnpj is not None else None
     if cnpj_companhia is None and codigo_cvm is None:
         return CadastroNormalizationResult(
             status="invalid",
             data=None,
             reason_code="identidade_ausente",
-            details={"linha_origem": linha_origem},
+            details={"linha_origem": linha_origem, **(detalhes or {})},
         )
     if denominacao_social is None:
         return CadastroNormalizationResult(
             status="invalid",
             data=None,
             reason_code="denominacao_social_ausente",
-            details={"linha_origem": linha_origem},
+            details={"linha_origem": linha_origem, **(detalhes or {})},
         )
 
     endereco = _normalizar_endereco(row)
@@ -207,11 +271,13 @@ def normalizar_linha_cadastro_aberta(
         "auditor": normalizar_texto(row.get("AUDITOR")),
         "cnpj_auditor": normalizar_cnpj_opcional(row.get("CNPJ_AUDITOR")),
     }
+    if resolucao_cnpj.cnpj_origem != cnpj_companhia:
+        data["cnpj_companhia_origem"] = resolucao_cnpj.cnpj_origem
     data["hash_sem_mercado"] = gerar_hash_canonico(
         {k: v for k, v in data.items() if k not in {"tipo_mercado", "hash_origem", "hash_sem_mercado"}}
     )
     data["hash_origem"] = gerar_hash_canonico({k: v for k, v in data.items() if k != "hash_origem"})
-    return CadastroNormalizationResult(status="valid", data=data)
+    return CadastroNormalizationResult(status="valid", data=data, details=detalhes)
 
 
 def normalizar_linha_cadastro_estrangeira(
@@ -220,22 +286,31 @@ def normalizar_linha_cadastro_estrangeira(
     linha_origem: int,
     arquivo_origem: str = ARQUIVO_CADASTRO_ESTRANGEIRA,
 ) -> CadastroNormalizationResult:
-    cnpj_companhia = normalizar_cnpj_opcional(row.get("CNPJ"))
     codigo_cvm = normalizar_codigo_cvm(row.get("CD_CVM"))
     denominacao_social = normalizar_texto(row.get("DENOM_SOCIAL"))
+    resolucao_cnpj = resolver_cnpj_cadastro(
+        row.get("CNPJ"),
+        arquivo_origem=arquivo_origem,
+        linha_origem=linha_origem,
+        codigo_cvm=codigo_cvm,
+        denominacao_social=denominacao_social,
+    )
+    cnpj_companhia = resolucao_cnpj.cnpj_canonico
+    diagnostico_cnpj = resolucao_cnpj.diagnostico
+    detalhes = {"diagnostico_cnpj": diagnostico_cnpj} if diagnostico_cnpj is not None else None
     if cnpj_companhia is None and codigo_cvm is None:
         return CadastroNormalizationResult(
             status="invalid",
             data=None,
             reason_code="identidade_ausente",
-            details={"linha_origem": linha_origem},
+            details={"linha_origem": linha_origem, **(detalhes or {})},
         )
     if denominacao_social is None:
         return CadastroNormalizationResult(
             status="invalid",
             data=None,
             reason_code="denominacao_social_ausente",
-            details={"linha_origem": linha_origem},
+            details={"linha_origem": linha_origem, **(detalhes or {})},
         )
 
     data: dict[str, Any] = {
@@ -268,11 +343,13 @@ def normalizar_linha_cadastro_estrangeira(
         "auditor": normalizar_texto(row.get("AUDITOR")),
         "cnpj_auditor": normalizar_cnpj_opcional(row.get("CNPJ_AUDITOR")),
     }
+    if resolucao_cnpj.cnpj_origem != cnpj_companhia:
+        data["cnpj_companhia_origem"] = resolucao_cnpj.cnpj_origem
     data["hash_sem_mercado"] = gerar_hash_canonico(
         {k: v for k, v in data.items() if k not in {"tipo_mercado", "hash_origem", "hash_sem_mercado"}}
     )
     data["hash_origem"] = gerar_hash_canonico({k: v for k, v in data.items() if k != "hash_origem"})
-    return CadastroNormalizationResult(status="valid", data=data)
+    return CadastroNormalizationResult(status="valid", data=data, details=detalhes)
 
 
 def selecionar_registro_canonico(registros: Iterable[dict[str, Any]]) -> dict[str, Any]:
@@ -336,19 +413,28 @@ def _buscar_companhia_existente(
     cnpj = registro.get("cnpj_companhia")
     codigo_cvm = registro.get("codigo_cvm")
     if ctx is not None:
-        if cnpj and cnpj in ctx.comp_by_cnpj:
-            return ctx.comp_by_cnpj[cnpj]
-        if codigo_cvm is not None and codigo_cvm in ctx.comp_by_cvm:
-            return ctx.comp_by_cvm[codigo_cvm]
-        return None
-    filtros = []
-    if cnpj is not None:
-        filtros.append(Companhia.cnpj_companhia == cnpj)
-    if codigo_cvm is not None:
-        filtros.append(Companhia.codigo_cvm == codigo_cvm)
-    if not filtros:
-        return None
-    return db.scalar(select(Companhia).where(or_(*filtros)))
+        por_cnpj = ctx.comp_by_cnpj.get(cnpj) if cnpj else None
+        por_codigo = ctx.comp_by_cvm.get(codigo_cvm) if codigo_cvm is not None else None
+    else:
+        filtros = []
+        if cnpj is not None:
+            filtros.append(Companhia.cnpj_companhia == cnpj)
+        if codigo_cvm is not None:
+            filtros.append(Companhia.codigo_cvm == codigo_cvm)
+        if not filtros:
+            return None
+        encontrados = list(db.execute(select(Companhia).where(or_(*filtros))).scalars())
+        por_cnpj = next((item for item in encontrados if cnpj is not None and item.cnpj_companhia == cnpj), None)
+        por_codigo = next(
+            (item for item in encontrados if codigo_cvm is not None and item.codigo_cvm == codigo_cvm),
+            None,
+        )
+
+    if por_cnpj is not None and por_codigo is not None and por_cnpj.id != por_codigo.id:
+        raise ValueError("Conflito entre CNPJ e codigo CVM durante reconciliacao do cadastro.")
+    if por_cnpj is not None and codigo_cvm is not None and por_cnpj.codigo_cvm not in (None, codigo_cvm):
+        raise ValueError("CNPJ do cadastro ja esta associado a outro codigo CVM.")
+    return por_cnpj or por_codigo
 
 
 def _upsert_companhia(
@@ -358,10 +444,13 @@ def _upsert_companhia(
 ) -> Companhia:
     companhia = _buscar_companhia_existente(db, registro_canonico, ctx=ctx)
     agora = _agora()
+    cnpj_solicitado = registro_canonico.get("cnpj_companhia")
+    if cnpj_solicitado is not None and not cnpj_tem_digitos_validos(cnpj_solicitado):
+        raise ValueError("CNPJ canonico do cadastro nao passou na validacao dos digitos verificadores.")
     if companhia is None:
         companhia = Companhia(
             id=uuid.uuid4(),
-            cnpj_companhia=registro_canonico.get("cnpj_companhia") or f"sem-cnpj-{registro_canonico['codigo_cvm']}",
+            cnpj_companhia=cnpj_solicitado or f"sem-cnpj-{registro_canonico['codigo_cvm']}",
             codigo_cvm=registro_canonico.get("codigo_cvm"),
             denominacao_social=registro_canonico.get("denominacao_social"),
             denominacao_comercial=registro_canonico.get("denominacao_comercial"),
@@ -415,7 +504,26 @@ def _upsert_companhia(
                 raise
             companhia = companhia_existente
 
+    cnpj_persistido = cnpj_solicitado
+    if cnpj_persistido is None:
+        cnpj_atual_valido = cnpj_tem_digitos_validos(companhia.cnpj_companhia)
+        cnpj_persistido = (
+            companhia.cnpj_companhia
+            if cnpj_atual_valido or companhia.cnpj_companhia.startswith("sem-cnpj-")
+            else f"sem-cnpj-{registro_canonico['codigo_cvm']}"
+        )
+    if cnpj_persistido != companhia.cnpj_companhia:
+        conflito_cnpj = ctx.comp_by_cnpj.get(cnpj_persistido) if ctx is not None else db.scalar(
+            select(Companhia).where(
+                Companhia.cnpj_companhia == cnpj_persistido,
+                Companhia.id != companhia.id,
+            )
+        )
+        if conflito_cnpj is not None and conflito_cnpj.id != companhia.id:
+            raise ValueError("CNPJ canonico do cadastro ja esta associado a outra companhia.")
+
     valores_negocio = {
+        "cnpj_companhia": cnpj_persistido,
         "codigo_cvm": companhia.codigo_cvm or registro_canonico.get("codigo_cvm"),
         "denominacao_social": registro_canonico.get("denominacao_social"),
         "denominacao_comercial": registro_canonico.get("denominacao_comercial"),
@@ -449,6 +557,13 @@ def _upsert_companhia(
     )
     for campo, valor in valores_negocio.items():
         setattr(companhia, campo, valor)
+    if ctx is not None:
+        for chave, companhia_cache in list(ctx.comp_by_cnpj.items()):
+            if companhia_cache.id == companhia.id and chave != cnpj_persistido:
+                del ctx.comp_by_cnpj[chave]
+        ctx.comp_by_cnpj[cnpj_persistido] = companhia
+        if companhia.codigo_cvm is not None:
+            ctx.comp_by_cvm[companhia.codigo_cvm] = companhia
     companhia.arquivo_origem = registro_canonico["arquivo_origem"]
     companhia.ano_origem = registro_canonico.get("ano_origem")
     companhia.linha_origem = registro_canonico.get("linha_origem")
@@ -465,7 +580,9 @@ def _upsert_registro_cvm(
     registro: dict[str, Any],
     ctx: CadastroBatchContext | None = None,
 ) -> tuple[CompanhiaRegistroCvm, str]:
-    cnpj_companhia = registro.get("cnpj_companhia")
+    # The canonical company CNPJ may be corrected from an independently
+    # evidenced source. This CVM registration row retains the source value.
+    cnpj_companhia = registro.get("cnpj_companhia_origem", registro.get("cnpj_companhia"))
     codigo_cvm = registro.get("codigo_cvm")
     fonte = registro["fonte_cadastro"]
 
@@ -611,6 +728,8 @@ def _upsert_identificador(
     confianca: str = "alta",
     ctx: CadastroBatchContext | None = None,
 ) -> None:
+    if tipo == "cnpj" and not cnpj_tem_digitos_validos(valor_normalizado):
+        raise ValueError("Identificador CNPJ do cadastro nao passou na validacao dos digitos verificadores.")
     existente: CompanhiaIdentificador | None = None
     if ctx is not None:
         existente = ctx.ident_cache.get((companhia.id, tipo, valor_normalizado, fonte))
@@ -642,6 +761,7 @@ def _upsert_identificador(
         return
     existente.ativo = True
     existente.confianca = confianca
+    existente.valid_to = None
 
 
 def gerar_identificadores_companhia(
@@ -651,7 +771,44 @@ def gerar_identificadores_companhia(
     registros: Iterable[dict[str, Any]],
     ctx: CadastroBatchContext | None = None,
 ) -> None:
-    for registro in registros:
+    registros_lista = list(registros)
+    cnpjs_por_fonte: dict[str, set[str]] = {}
+    for registro in registros_lista:
+        cnpj = registro.get("cnpj_companhia")
+        if cnpj:
+            cnpjs_por_fonte.setdefault(registro["fonte_cadastro"], set()).add(cnpj)
+
+    if ctx is not None:
+        identificadores_existentes = list(ctx.ident_cache.values())
+    else:
+        identificadores_existentes = list(
+            db.execute(
+                select(CompanhiaIdentificador).where(
+                    CompanhiaIdentificador.companhia_id == companhia.id,
+                    CompanhiaIdentificador.tipo == "cnpj",
+                )
+            ).scalars()
+        )
+    hoje = datetime.now(UTC).date()
+    fontes_cadastro = {registro["fonte_cadastro"] for registro in registros_lista}
+    for identificador in identificadores_existentes:
+        if (
+            identificador.companhia_id == companhia.id
+            and identificador.tipo == "cnpj"
+            and identificador.ativo
+            and (
+                not cnpj_tem_digitos_validos(identificador.valor_normalizado)
+                or (
+                    identificador.fonte in fontes_cadastro
+                    and identificador.valor_normalizado
+                    not in cnpjs_por_fonte.get(identificador.fonte, set())
+                )
+            )
+        ):
+            identificador.ativo = False
+            identificador.valid_to = hoje
+
+    for registro in registros_lista:
         cnpj = registro.get("cnpj_companhia")
         codigo_cvm = registro.get("codigo_cvm")
         if cnpj:
@@ -769,6 +926,25 @@ def _ler_csv(payload: bytes) -> list[dict[str, str]]:
     return list(csv.DictReader(io.StringIO(_decode_csv(payload)), delimiter=";"))
 
 
+def _registrar_diagnostico_cnpj(diagnostico: dict[str, Any]) -> None:
+    cnpj_origem = str(diagnostico.get("cnpj_origem") or "")
+    cnpj_canonico = str(diagnostico.get("cnpj_canonico") or "")
+    _logger.warning(
+        "cvm_registry_cnpj_source_mismatch",
+        extra={
+            "event_code": "cvm_registry_cnpj_source_mismatch",
+            "codigo_cvm": diagnostico.get("codigo_cvm"),
+            "arquivo_origem": diagnostico.get("arquivo_origem"),
+            "linha_origem": diagnostico.get("linha_origem"),
+            "motivo": diagnostico.get("motivo"),
+            "cnpj_origem_sufixo": cnpj_origem[-4:] or None,
+            "cnpj_canonico_sufixo": cnpj_canonico[-4:] or None,
+            "correcao_aplicada": bool(diagnostico.get("correcao_aplicada")),
+            "regra_correcao": diagnostico.get("regra"),
+        },
+    )
+
+
 def _download(url: str, *, timeout: float) -> bytes:
     response = httpx.get(url, timeout=timeout)
     response.raise_for_status()
@@ -837,6 +1013,7 @@ def pre_processar_cadastro(
     force_reimport: bool = False,
     downloader: Any | None = None,
     pending_update_id: str | None = None,
+    materializar_isin_se_inalterado: bool = False,
 ) -> dict[str, Any]:
     from app.models.ingestion import IngestionRun
     from app.models.sincronizacao import ExecucaoSincronizacao
@@ -883,7 +1060,6 @@ def pre_processar_cadastro(
     storage_path = Path(settings.storage_dir) / str(execucao.id)
     dest_abertas = storage_path / ARQUIVO_CADASTRO_ABERTA
     dest_estrangeiras = storage_path / ARQUIVO_CADASTRO_ESTRANGEIRA
-
     try:
         if downloader is not None:
             dest_abertas.parent.mkdir(parents=True, exist_ok=True)
@@ -908,7 +1084,29 @@ def pre_processar_cadastro(
             hash_arquivo=hash_arquivo,
             execucao_atual_id=execucao.id,
         )
-        if anterior is not None and not force_reimport:
+        from app.services.ingestion.history import (
+            has_complete_member_history,
+            history_package_matches_source,
+        )
+
+        history_baseline_complete = has_complete_member_history(
+            db,
+            tipo_fonte="cadastro",
+            ano=None,
+            member_names=(ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA),
+            row_kind="raw_csv",
+        ) and history_package_matches_source(
+            db,
+            tipo_fonte="cadastro",
+            ano=None,
+            logical_file=ARQUIVO_LOGICO_CADASTRO,
+            source_sha256=hash_arquivo,
+        )
+        if anterior is not None and not force_reimport and history_baseline_complete:
+            if materializar_isin_se_inalterado:
+                from app.services.ingestion.isin import registrar_materializacao_isin
+
+                registrar_materializacao_isin(db, run)
             execucao.status = "skipped"
             execucao.finalizada_em = _agora()
             update_run_state(run, status="skipped", phase="complete", finished_at=_agora())
@@ -975,7 +1173,7 @@ def pre_processar_cadastro(
             db,
             run=run,
             source_url=f"{url_aberta}|{url_estrang}",
-            source_filename=f"{ARQUIVO_CADASTRO_ABERTA}+{ARQUIVO_CADASTRO_ESTRANGEIRA}",
+            source_filename=ARQUIVO_LOGICO_CADASTRO,
             content_sha256=hash_arquivo,
             members=[
                 {
@@ -1036,7 +1234,7 @@ def ingerir_cadastro(
 ) -> dict[str, Any]:
     from pathlib import Path
 
-    from app.models.ingestion import IngestionRun
+    from app.models.ingestion import IngestionFile, IngestionFileMember, IngestionRun
     from app.services.ingestion.file_manager import (
         detect_encoding_and_delimiter,
         download_file_to_disk,
@@ -1069,6 +1267,12 @@ def ingerir_cadastro(
     storage_path = Path(settings.storage_dir) / str(execucao.id)
     dest_abertas = storage_path / ARQUIVO_CADASTRO_ABERTA
     dest_estrangeiras = storage_path / ARQUIVO_CADASTRO_ESTRANGEIRA
+    history_writers: dict[str, Any] = {}
+    history_rows_by_file: dict[str, list[dict[str, Any]]] = {}
+    history_versions_by_member: dict[str, list[uuid.UUID]] = {
+        ARQUIVO_CADASTRO_ABERTA: [],
+        ARQUIVO_CADASTRO_ESTRANGEIRA: [],
+    }
 
     try:
         # Self-healing fallback: make sure both files are on disk
@@ -1089,32 +1293,125 @@ def ingerir_cadastro(
                 download_file_to_disk(url_estrang, str(dest_estrangeiras), timeout=120)
 
         enc_aberta, del_aberta = detect_encoding_and_delimiter(str(dest_abertas))
-        _, rows_aberta_tuples, _ = read_staged_csv_rows_from_disk(str(dest_abertas), enc_aberta, delimiter=del_aberta)
+        header_aberta, rows_aberta_tuples, _ = read_staged_csv_rows_from_disk(
+            str(dest_abertas), enc_aberta, delimiter=del_aberta
+        )
         abertas = [row for _, row in rows_aberta_tuples]
 
         enc_estrang, del_estrang = detect_encoding_and_delimiter(str(dest_estrangeiras))
-        _, rows_estrang_tuples, _ = read_staged_csv_rows_from_disk(str(dest_estrangeiras), enc_estrang, delimiter=del_estrang)
+        header_estrang, rows_estrang_tuples, _ = read_staged_csv_rows_from_disk(
+            str(dest_estrangeiras), enc_estrang, delimiter=del_estrang
+        )
         estrangeiras = [row for _, row in rows_estrang_tuples]
 
         normalizados: list[dict[str, Any]] = []
         rejeitados = 0
+        rejeitados_por_arquivo = {
+            ARQUIVO_CADASTRO_ABERTA: 0,
+            ARQUIVO_CADASTRO_ESTRANGEIRA: 0,
+        }
+        hash_abertas = _sha256_arquivo(dest_abertas)
+        hash_estrangeiras = _sha256_arquivo(dest_estrangeiras)
+        hash_arquivo = hashlib.sha256(f"{hash_abertas}:{hash_estrangeiras}".encode()).hexdigest()
+        expected_members = {ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA}
+        prepared_members = (
+            {
+                member.member_name: member
+                for member in db.scalars(
+                    select(IngestionFileMember)
+                    .join(IngestionFile, IngestionFile.id == IngestionFileMember.ingestion_file_id)
+                    .where(
+                        IngestionFile.ingestion_run_id == run.id,
+                        IngestionFileMember.member_name.in_(expected_members),
+                    )
+                ).all()
+            }
+            if run is not None
+            else {}
+        )
+        if set(prepared_members) != expected_members:
+            raise ValueError("cadastro_prepared_members_missing")
+        for member_name, actual_hash in (
+            (ARQUIVO_CADASTRO_ABERTA, hash_abertas),
+            (ARQUIVO_CADASTRO_ESTRANGEIRA, hash_estrangeiras),
+        ):
+            if prepared_members[member_name].member_sha256 != actual_hash:
+                raise ValueError(f"cadastro_prepared_member_hash_mismatch:{member_name}")
+        if execucao.hash_arquivo != hash_arquivo:
+            raise ValueError("cadastro_prepared_pair_hash_mismatch")
+
+        from app.services.ingestion.history import record_raw_csv_history
+
+        if run is not None:
+            for member_name, member_path, member_sha256 in (
+                (ARQUIVO_CADASTRO_ABERTA, dest_abertas, hash_abertas),
+                (ARQUIVO_CADASTRO_ESTRANGEIRA, dest_estrangeiras, hash_estrangeiras),
+            ):
+                raw_version = record_raw_csv_history(
+                    db,
+                    run=run,
+                    member_name=member_name,
+                    payload=member_path.read_bytes(),
+                    source_sha256=member_sha256,
+                    logical_file=member_name,
+                )
+                if raw_version is not None:
+                    history_versions_by_member[member_name].append(raw_version.id)
+
+        from app.services.ingestion.history import HistoryWriter
+
+        def obter_writer(arquivo: str, source_sha256: str) -> Any | None:
+            if run is None:
+                return None
+            writer = history_writers.get(arquivo)
+            if writer is None:
+                writer = HistoryWriter(
+                    db,
+                    run=run,
+                    member_name=arquivo,
+                    source_sha256=source_sha256,
+                    contract_version="cadastro-normalized-v2",
+                    row_kind="cadastro_registro_cvm",
+                    logical_file=arquivo,
+                    natural_key_fn=_cadastro_history_key,
+                )
+                history_writers[arquivo] = writer
+                history_rows_by_file[arquivo] = []
+            return writer
+
+        def capturar_historico(arquivo: str, source_sha256: str, row: dict[str, Any]) -> None:
+            writer = obter_writer(arquivo, source_sha256)
+            if writer is None:
+                return
+            history_rows_by_file[arquivo].append(row)
+
+        obter_writer(ARQUIVO_CADASTRO_ABERTA, hash_abertas)
+        obter_writer(ARQUIVO_CADASTRO_ESTRANGEIRA, hash_estrangeiras)
 
         for linha_origem, row in enumerate(abertas, start=2):
             resultado = normalizar_linha_cadastro_aberta(row, linha_origem=linha_origem)
+            diagnostico_cnpj = (resultado.details or {}).get("diagnostico_cnpj")
+            if diagnostico_cnpj is not None:
+                _registrar_diagnostico_cnpj(diagnostico_cnpj)
             if resultado.status != "valid" or resultado.data is None:
                 rejeitados += 1
+                rejeitados_por_arquivo[ARQUIVO_CADASTRO_ABERTA] += 1
                 continue
             normalizados.append(resultado.data)
+            capturar_historico(ARQUIVO_CADASTRO_ABERTA, hash_abertas, resultado.data)
 
         for linha_origem, row in enumerate(estrangeiras, start=2):
             resultado = normalizar_linha_cadastro_estrangeira(row, linha_origem=linha_origem)
+            diagnostico_cnpj = (resultado.details or {}).get("diagnostico_cnpj")
+            if diagnostico_cnpj is not None:
+                _registrar_diagnostico_cnpj(diagnostico_cnpj)
             if resultado.status != "valid" or resultado.data is None:
                 rejeitados += 1
+                rejeitados_por_arquivo[ARQUIVO_CADASTRO_ESTRANGEIRA] += 1
                 continue
             normalizados.append(resultado.data)
+            capturar_historico(ARQUIVO_CADASTRO_ESTRANGEIRA, hash_estrangeiras, resultado.data)
 
-        hash_abertas = _sha256_arquivo(dest_abertas)
-        hash_estrangeiras = _sha256_arquivo(dest_estrangeiras)
         checksum_cadastro = hashlib.sha256(
             f"{ARQUIVO_CADASTRO_ABERTA}:{hash_abertas}:{ARQUIVO_CADASTRO_ESTRANGEIRA}:{hash_estrangeiras}".encode()
         ).hexdigest()
@@ -1124,6 +1421,76 @@ def ingerir_cadastro(
             referencia_fonte=f"{ARQUIVO_CADASTRO_ABERTA}+{ARQUIVO_CADASTRO_ESTRANGEIRA}",
             checksum_fonte=checksum_cadastro,
         )
+
+        coverage_by_member: dict[str, tuple[bool, str | None]] = {}
+        for arquivo, writer in history_writers.items():
+            pending = history_rows_by_file[arquivo]
+            if pending:
+                writer.write_rows(_cadastro_history_rows(pending))
+            source_row_count = len(abertas) if arquivo == ARQUIVO_CADASTRO_ABERTA else len(estrangeiras)
+            complete = source_row_count > 0 and rejeitados_por_arquivo[arquivo] == 0
+            coverage_message = None
+            if not complete:
+                coverage_message = "arquivo_vazio" if source_row_count == 0 else "linhas_rejeitadas"
+            coverage_by_member[arquivo] = (complete, coverage_message)
+            version = writer.finalize(
+                complete=complete,
+                coverage_message=coverage_message,
+            )
+            if version is not None:
+                history_versions_by_member[arquivo].append(version.id)
+            writer.close()
+
+        if run is not None:
+            from app.services.ingestion.history import (
+                HistoryPackageMemberInput,
+                record_history_package,
+            )
+
+            header_by_member = {
+                ARQUIVO_CADASTRO_ABERTA: header_aberta,
+                ARQUIVO_CADASTRO_ESTRANGEIRA: header_estrang,
+            }
+            member_size_by_name = {
+                ARQUIVO_CADASTRO_ABERTA: dest_abertas.stat().st_size,
+                ARQUIVO_CADASTRO_ESTRANGEIRA: dest_estrangeiras.stat().st_size,
+            }
+            member_sha_by_name = {
+                ARQUIVO_CADASTRO_ABERTA: hash_abertas,
+                ARQUIVO_CADASTRO_ESTRANGEIRA: hash_estrangeiras,
+            }
+            package_members = []
+            for member_name in (ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA):
+                complete, coverage_message = coverage_by_member[member_name]
+                package_members.append(
+                    HistoryPackageMemberInput(
+                        member_name=member_name,
+                        sha256=member_sha_by_name[member_name],
+                        size_bytes=member_size_by_name[member_name],
+                        header=header_by_member[member_name],
+                        status="captured" if complete else "partial",
+                        coverage_status="complete" if complete else "partial",
+                        history_version_ids=tuple(history_versions_by_member[member_name]),
+                    )
+                )
+            partial_members = [
+                f"{member_name}:{coverage_by_member[member_name][1]}"
+                for member_name in (ARQUIVO_CADASTRO_ABERTA, ARQUIVO_CADASTRO_ESTRANGEIRA)
+                if not coverage_by_member[member_name][0]
+            ]
+            record_history_package(
+                db,
+                run=run,
+                logical_file=ARQUIVO_LOGICO_CADASTRO,
+                source_sha256=hash_arquivo,
+                members=package_members,
+                complete=not partial_members,
+                coverage_message=None if not partial_members else ";".join(partial_members),
+            )
+
+        from app.services.ingestion.isin import registrar_materializacao_isin
+
+        registrar_materializacao_isin(db, run)
 
         execucao.total_linhas_lidas = len(abertas) + len(estrangeiras)
         execucao.total_inseridos = contadores["inseridos"]
@@ -1159,6 +1526,8 @@ def ingerir_cadastro(
         }
 
     except Exception as exc:
+        for writer in history_writers.values():
+            writer.close()
         db.rollback()
         execucao_erro = db.get(ExecucaoSincronizacao, execucao.id)
         if execucao_erro is not None:
@@ -1220,6 +1589,7 @@ def sincronizar_cadastro_companhias(
         force_reimport=force_reimport,
         downloader=downloader,
         pending_update_id=pending_update_id,
+        materializar_isin_se_inalterado=True,
     )
     if phase1_res["status"] == "skipped":
         return phase1_res

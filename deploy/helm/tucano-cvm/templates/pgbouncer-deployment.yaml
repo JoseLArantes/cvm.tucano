@@ -1,0 +1,74 @@
+{{- if .Values.pgbouncer.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "tucano-cvm.fullname" . }}-pgbouncer
+  labels:
+    {{- include "tucano-cvm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pgbouncer
+spec:
+  replicas: {{ .Values.pgbouncer.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "tucano-cvm.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: pgbouncer
+  template:
+    metadata:
+      labels:
+        {{- include "tucano-cvm.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: pgbouncer
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: pgbouncer
+          image: "{{ .Values.pgbouncer.image.repository }}:{{ .Values.pgbouncer.image.tag }}@{{ required "Pin pgbouncer.image.digest to an immutable sha256 digest." .Values.pgbouncer.image.digest }}"
+          imagePullPolicy: IfNotPresent
+          command: ["pgbouncer"]
+          args: ["/etc/pgbouncer/pgbouncer.ini"]
+          ports:
+            - name: postgres
+              containerPort: {{ .Values.pgbouncer.servicePort }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: postgres
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 6
+          livenessProbe:
+            tcpSocket:
+              port: postgres
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.pgbouncer.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/pgbouncer/pgbouncer.ini
+              subPath: pgbouncer.ini
+              readOnly: true
+            - name: auth
+              mountPath: /etc/pgbouncer/auth
+              readOnly: true
+            - name: postgres-ca
+              mountPath: /etc/pgbouncer/ca/ca.crt
+              subPath: ca.crt
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "tucano-cvm.fullname" . }}-pgbouncer
+        - name: auth
+          secret:
+            secretName: {{ required "Set pgbouncer.authSecretName to a Secret with the SCRAM userlist file." .Values.pgbouncer.authSecretName }}
+            items:
+              - key: {{ .Values.pgbouncer.authSecretKey | quote }}
+                path: userlist.txt
+        - name: postgres-ca
+          secret:
+            secretName: {{ required "Set postgresTls.secretName to a Secret containing the PostgreSQL CA." .Values.postgresTls.secretName }}
+            items:
+              - key: {{ .Values.postgresTls.secretKey | quote }}
+                path: ca.crt
+{{- end }}

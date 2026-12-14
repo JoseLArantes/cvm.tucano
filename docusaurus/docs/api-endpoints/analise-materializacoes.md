@@ -49,10 +49,13 @@ A materializacao canonica usa:
 - retries operacionais
 - self-healing para campanhas presas ou chunks stale
 
-Por padrao:
+Elegibilidade:
 
-- campanhas automaticas e fluxos padrao nao incluem companhias com `situacao_registro=CANCELADA`
-- companhias canceladas so entram com override explicito em disparos pontuais
+- campanhas, execucoes pontuais, reparos e backfills processam somente companhias com `situacao_registro=ATIVO`
+- demais situacoes, inclusive cadastro ausente ou sem situacao, sao excluidas da selecao
+- flags legadas de inclusao de canceladas nao alteram essa regra
+
+O resumo da campanha registra a selecao em `summary.selection`: `requested_codigo_cvm_count`, `eligible_codigo_cvm_count`, `excluded_non_active_codigo_cvm_count`, `excluded_non_active_by_situacao_registro` e `selection_policy`. Chamadas antigas que solicitarem o override tambem ficam sinalizadas por `legacy_incluir_canceladas_ignored`, sem alterar a elegibilidade.
 
 Controles de concorrencia:
 
@@ -75,9 +78,10 @@ Cada execucao pode ser:
 
 Regra operacional atual:
 
-- campanhas automaticas e fluxos padrao excluem companhias com `situacao_registro=CANCELADA`
-- se uma execucao pontual for disparada sem override para uma companhia cancelada, a execucao e registrada e concluida sem produzir revisoes, com sinalizacao de skip operacional no `summary`
-- a materializacao pontual de canceladas so ocorre quando o operador informa explicitamente o override de inclusao
+- campanhas automaticas, execucoes pontuais, reparos e backfills processam somente companhias com `situacao_registro=ATIVO`
+- uma execucao legada ou item pendente cuja companhia deixou de estar `ATIVO` e concluido sem produzir revisoes, com `summary.skipped_reason=COMPANY_NOT_ACTIVE`
+- em campanhas, esses itens recebem status `skipped` e a razao `COMPANY_NOT_ACTIVE`
+- o campo de inclusao de canceladas mantido em chamadas internas antigas e ignorado
 
 Parametros:
 
@@ -199,6 +203,7 @@ Semantica:
 
 - `period_ids` define quais períodos serão avaliados para repair
 - `metricas` valida e explica a solicitação, mas a recomposição real continua sendo por companhia, escopo e janela de conhecimento
+- somente companhias com `situacao_registro=ATIVO` podem entrar no repair; outras situações são rejeitadas com `COMPANY_NOT_ACTIVE`
 - `mode=missing_only` aceita períodos com dado bruto e lacuna canônica/materializada
 - o backend deriva `invalidated_from` pelo documento CVM mais antigo que suporta os períodos aceitos
 - a campanha criada usa `source=manual_repair` e `chunk_size=1`
@@ -228,7 +233,12 @@ Rejeições comuns:
 
 ## `GET /analise/materializacoes/monitoramento`
 
-Retorna um snapshot operacional das filas e campanhas de materializacao.
+Retorna um snapshot operacional das filas e campanhas de materializacao. O campo
+`fila.materialization_queue_depth` observa a fila de chunks e materializacoes
+individuais; `fila.materialization_control_queue_depth` observa a fila de
+orquestracao de campanhas e varreduras de controle. Ambos podem ser `null` se o
+broker Redis nao responder. Os estados persistidos no PostgreSQL continuam sendo
+a fonte autoritativa do progresso.
 
 Esse endpoint é uma fonte genérica para consoles administrativos, CLIs, automações e serviços externos.
 
@@ -292,7 +302,12 @@ Semantica importante:
 ## `GET /analise/materializacoes/controle`
 
 Retorna o estado consolidado do gate de materializacao e do modo manual persistido.
-As filas continuam isoladas: ingestao usa `ingestion` e `ingestion_control`; materializacao usa `analise_materializacao`.
+As filas continuam isoladas: ingestao usa `ingestion` e `ingestion_control`;
+chunks e materializacoes individuais usam `analise_materializacao`; orquestracao
+de campanhas e as varreduras de recuperacao/reconciliacao usam
+`analise_materializacao_control`, consumida por um worker dedicado com
+concorrencia 1. As tres mensagens periodicas de controle expiram apos o proprio
+intervalo para nao acumular leituras antigas da fila.
 
 Status de ingestao que fecham o gate automatico:
 
@@ -469,10 +484,10 @@ Em uma execução bem-sucedida, `summary` também informa o prewarm do relatóri
 | `fundamentalista_snapshot_source` | Origem usada para produzir o read model, normalmente `compiled_canonical`. |
 | `fundamentalista_snapshot_error` | Classe do erro quando o prewarm falha; presente somente nesse caso. |
 
-Quando uma companhia estiver com `situacao_registro=CANCELADA` e nao houver override explicito de inclusao, o `summary` pode trazer:
+Quando uma companhia nao estiver com `situacao_registro=ATIVO`, o `summary` pode trazer:
 
-- `skipped_reason=COMPANHIA_CANCELADA`
-- `company_status=CANCELADA`
+- `skipped_reason=COMPANY_NOT_ACTIVE`
+- `company_status` com o valor cadastral observado
 - contadores de revisoes em zero
 
 ## `POST /analise/materializacoes/{execucao_id}/reconcile`
@@ -510,3 +525,28 @@ Erros operacionais:
 - `503 TASK_INSPECTION_UNAVAILABLE`: inspeção Celery indisponível; resposta inclui `retryable=true` e `Retry-After`.
 
 Um sweep periódico executa apenas a promoção segura de `completion_pending` para `success`. Estados sem evidência suficiente permanecem inalterados.
+
+## Projeção da Matriz Fundamentalista
+
+A geração canônica bem-sucedida registra a pendência da matriz na mesma
+transação dos fatos. Depois do commit, o controle despacha o trabalho para a
+fila de materialização. O worker publica anual e trimestral juntos por
+companhia e escopo. Pausa manual e ingestão ativa continuam bloqueando novos
+trabalhos. A recuperação periódica existente retoma pendências e reservas
+vencidas mesmo se o sinal para o Celery se perder.
+
+Para liberar em canário, aplique a migração e configure
+`ANALISE_MATRIZ_PROJECTION_CVM_CODES` com os códigos CVM separados por vírgula.
+Para Petrobras, WEG, Itaú e Vivara, use `9512,5410,19348,24805`.
+A lista vazia abrange todos os emissores ativos com geração elegível.
+Habilite `ANALISE_MATRIZ_PROJECTION_WRITE_ENABLED` e execute
+`python -m app.analytics.matrix_projection_cli` no ambiente do CVM para
+registrar a carga inicial em lotes. O comando pode ser repetido e aceita
+`--after-code` para retomar a listagem. Após comparar os recortes canônicos,
+habilite `ANALISE_MATRIZ_PROJECTION_READ_ENABLED`. Ambas as flags começam
+desligadas. Desligar a leitura volta ao caminho canônico da Etapa 1.
+
+Observe `matrix_projection.result` com `trigger=generation` e resultado
+`published` ou `verified` para medir o atraso após a geração canônica,
+`matrix_projection.blocked` para identificar pausas e
+`X-Analise-Source` para acompanhar a origem da leitura.

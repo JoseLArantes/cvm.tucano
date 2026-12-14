@@ -2,12 +2,135 @@
 
 Este arquivo registra apenas mudancas com impacto consumivel por clientes da API.
 
+## 2026-12-04 · Histórico consultável de ingestão
+
+- `GET /ingestion/historico/versoes` combina versões de membros e manifestos de pacote, diferenciados por `resource_type` (`member` ou `package`). Os manifestos de pacote incluem inventário e `history_version_ids` para cada projeção; hashes iguais ainda podem identificar publicações distintas.
+- `GET /ingestion/historico/versoes/{version_id}` retorna o manifesto público identificado pelo UUID, sem expor caminhos do Artifact Store. `GET /ingestion/historico/pacotes` pagina os manifestos de pacote e `GET /ingestion/historico/pacotes/{package_version_id}` detalha hashes, cabeçalhos, cobertura, vínculos de projeção e o resumo estrutural adjacente.
+- `GET /ingestion/historico/versoes/{version_id}/registros` recupera valores preservados na versão. Em projeções normalizadas, `values` exclui metadados de origem/armazenamento (`arquivo_origem`, `ano_origem`, `linha_origem`, `companhia_id`, `hash_origem`, `normalized_hash`, `natural_key` e `row_kind`), que não definem mudança de negócio. `raw_csv` e `raw_text` preservam seus valores recebidos. Se `version_id` identificar um pacote ZIP, `member_name` é obrigatório e `row_kind` também deve ser informado quando o membro possuir mais de uma projeção. O retorno inclui `history_version_id` para identificar a projeção selecionada. `key` recebe um objeto JSON com a identidade registrada.
+- `GET /ingestion/historico/versoes/{version_id}/alteracoes` aceita `base_version_id`, `member_name`, `row_kind`, `cursor`, `limit`, `change_type` (`added`, `removed`, `updated` ou `variants_changed`) e `key`. Para comparar a estrutura de pacotes, use `GET /ingestion/historico/pacotes/{package_version_id}/alteracoes`; remoções só são inferidas com inventário completo. Cada alteração de registro inclui `natural_key`, `previous`, `current` e `changed_fields`.
+- `identity_strategy=natural_key_or_content_hash_multiset` informa o fallback híbrido: chaves naturais são usadas quando o protocolo oficial está presente; sem ele, a comparação preserva o conteúdo e as ocorrências, sem parear por posição.
+- Em `changed_fields`, `previous` ou `current` com `{"$missing": true}` significa que o campo não existia naquela versão; `null` significa que o campo existia com valor nulo. A ordem de listas é preservada e a representação textual decimal mantém sua precisão.
+- Versões ausentes retornam `404`; base ausente, escopo incompatível ou cobertura insuficiente para inferir retiradas retornam `409`; filtros ou cursores inválidos retornam `422`; falha temporária de leitura retorna `503` com `detail=artifact_store_indisponivel`, e conteúdo ausente/corrompido ou checksum inválido retorna `503` com `detail=artifact_historico_invalido`.
+- A primeira captura histórica por escopo estabelece a base, então versões anteriores à ativação podem não ter valores recuperáveis. A posição da linha CSV não participa da identidade da comparação.
+- As respostas de `/ingestion/runs`, `/ingestion/runs/{run_id}/members`, `/ingestion/files`, `/ingestion/files/{file_id}`, `/ingestion/members` e timelines de membro incluem `history_references`: UUID, tipo, link, hash e cobertura comprovada dos manifestos associados. Arquivos compactados apontam ao último pacote completo, arquivos simples às projeções completas vigentes, e membros às projeções vinculadas. A ausência da lista significa que ainda não há uma captura histórica correspondente, não que os dados tenham cobertura completa.
+
+## 2026-11-30 · Matriz contábil canônica
+
+- A leitura corrente pode usar a projeção persistida, identificada por `X-Analise-Source: db_projection`. O corpo, os filtros e a leitura histórica mantêm o mesmo contrato. A atualização da versão do validador pode gerar um `200` na primeira revalidação após a publicação.
+- `GET /analise/companhias/{codigo_cvm}/series/matriz` entrega até 10 exercícios em `annual` ou 12 trimestres isolados em `quarterly`. Aceita `escopo` e exige `as_of`.
+- As linhas incluem valores decimais, unidade, motivos de ausência e referências documentais. O corpo inclui a geração canônica, YoY, médias por horizonte com contagem, CAGR anual e LTM com quatro trimestres consecutivos.
+- `not_materialized` identifica recortes sem série preparada. Respostas canônicas incluem `ETag` e aceitam `If-None-Match` para obter `304`.
+
+## 2026-11-27 - Fila de controle no monitoramento de materializacao
+
+- `GET /analise/materializacoes/monitoramento` passa a expor `fila.materialization_control_queue_depth`, com a profundidade da fila exclusiva de orquestracao e varreduras periodicas.
+- `fila.materialization_queue_depth` permanece como a profundidade da fila de chunks e materializacoes individuais.
+- Os dois campos podem ser `null` quando a consulta ao broker Redis nao estiver disponivel; eles nao substituem os estados persistidos de campanhas, itens e chunks.
+
+## 2026-11-24 - LPA declarado e VPA agregado
+
+- O catálogo, as séries, as comparações e o fundamentalista, incluindo o resumo anual, incluem `lpa_basico_<classe>`, `lpa_diluido_<classe>` e `vpa`, com unidade `BRL/ação`.
+- O LPA usa o valor declarado pela classe e pelo recorte, sem aplicar o multiplicador do formulário. O VPA usa balanço e composição de capital da mesma versão do DFP ou ITR. As respostas indicam quando faltam dados e mantêm a proveniência de cada insumo.
+- O motor passa a `2026.4` e o relatório a `2.1.0`. Até a materialização da nova versão por companhia, os valores são resolvidos em `runtime_fallback`.
+- Os agregados setoriais usam exclusivamente fatos canônicos da versão vigente. A cobertura setorial volta a incorporar cada companhia conforme a materialização em `2026.4` é concluída.
+
+## 2026-11-22 - Documentação OpenAPI dos ISINs
+
+- `POST /ingestion/sincronizacoes/isin` aparece nos grupos `ingestion` e `isin` do Swagger, com exemplos, permissões e estados operacionais.
+- `GET /isin` documenta filtros, paginação, autenticação e exemplos da referência importada. A atualização das listas nas companhias ocorre na sincronização posterior do CADASTRO.
+
+## 2026-11-19 - Elegibilidade estrita de companhias na materializacao analitica
+
+### Superficies afetadas
+
+- `GET /analise/materializacoes`
+- `GET /analise/materializacoes/{execucao_id}`
+- `GET /analise/materializacoes/monitoramento`
+- `POST /analise/materializacoes/companhias/{codigo_cvm}/repair`
+- Campanhas criadas apos ingestao financeira
+
+### Comportamento entregue
+
+- Execucoes automaticas, pontuais, reparos e backfills materializam somente companhias cujo `situacao_registro`, normalizado, seja `ATIVO`.
+- Situacoes diferentes e cadastros ausentes sao excluidos ao criar campanhas; `summary.selection` expoe contagens solicitadas, elegiveis e excluidas, exclusoes por situacao, `selection_policy` e o registro do override legado ignorado.
+- Itens antigos que chegam a execucao depois de a companhia deixar de estar `ATIVO` sao concluidos como `skipped`, com motivo `COMPANY_NOT_ACTIVE`, sem gerar revisoes canonicas.
+- O repair de uma companhia fora de `ATIVO` e rejeitado e nao cria campanha. Flags legadas de inclusao de canceladas nao fazem bypass da regra.
+
+## 2026-11-18 - FRE histórico de dívida e consulta contratual por corte
+
+### Superfícies afetadas
+
+- `GET /fre/endividamento` e `GET /fre/obrigacoes`
+- `GET /analise/companhias/{codigo_cvm}/obrigacoes-contratuais`
+- `POST /analise/companhias/{codigo_cvm}/obrigacoes-contratuais`
+- `GET /analise/companhias/{codigo_cvm}/fundamentalista`
+
+### Comportamento entregue
+
+- Os dois quadros opcionais históricos do FRE passam a ser promovidos e consultáveis com filtros por emissor, referência, ano de origem, versão e documento. As respostas preservam decimal, arquivo, ano, linha, hash, link do formulário e fingerprint da linha; cópias idênticas são deduplicadas e linhas distintas sob a mesma classificação permanecem separadas.
+- As consultas FRE declaram como nulas moeda, escala e unidades que os arquivos não comprovam. Valores não são convertidos e faixas de obrigações não são apresentadas como parcelas contratuais.
+- A consulta contratual entrega registros versionados com replay de corte informacional, evidências, identidade do revisor e autoria de gravação separados, comparação aritmética de covenant calculada pelo serviço, estado verificado independente, waiver limitado a testes, projeção de vencimento e eventos de processos.
+- O lote administrativo é atômico e idempotente por companhia, tipo, ID estável e revisão. Repetição de conteúdo igual é aceita; divergência para uma revisão existente retorna `409`.
+- `debt_profile.inadimplencia_ou_descumprimento` agora é anulável, e vencimentos, covenants e inadimplência recebem estados explícitos. Até coleta ou verificação, os estados são `nao_coletado` e a inadimplência é `null`. `report_version` passa a `2.0.0`; cache Redis e seleção de snapshot usam essa versão para evitar payload legado.
+
+## 2026-11-18 - Catalogo, fundamentos e informes mensais de FII
+
+### Superficies afetadas
+
+- `GET /fiis` com filtros por CNPJ, tipo, nome, ISIN, segmento e negociação em bolsa
+- `GET /fiis/{cnpj}/{tipo}` para perfil e fundamentos vigentes
+- `GET /fiis/{cnpj}/{tipo}/informes` com filtros por competência e versão
+- `GET /fiis/{cnpj}/{tipo}/informes/{competencia}` para os dados das três seções e proveniência
+
+### Comportamento entregue
+
+- Catálogo e histórico são alimentados pelos ZIPs anuais do Informe Mensal Estruturado da CVM desde 2016. A identidade diferencia fundo e classe, aceita CNPJ alfanumérico e mantém decimais da fonte como strings.
+- Os payloads expõem perfil, patrimônio, cotistas, indicadores de rentabilidade, dividend yield e composição de ativos e passivos. Decimais chegam como strings exatas; cada seção descreve unidades e proveniência. A seção financeira sem atribuição segura entre fundo e classe é sinalizada como `ambiguo`, com `dados=null` e variantes rastreáveis.
+- `todas_versoes=true` inclui versões observadas em publicações anteriores, e `consta_no_snapshot_atual` identifica se cada seção ainda está no ZIP anual publicado.
+- A ingestão valida e publica as três seções em conjunto, mantém a última publicação válida em caso de falha, compara alterações efetivas por campo e conserva informes retirados do snapshot.
+- Quando `AUTO_TRIGGER_UPDATES=true`, a descoberta dos arquivos da CVM é agendada semanalmente às segundas-feiras, às 08h30, em `America/Sao_Paulo`.
+
 Convencoes deste changelog:
 
 - cada entrada lista endpoints ou superficies afetadas;
 - descreve o comportamento atual entregue ao cliente;
 - documentacao editorial sem mudanca de contrato nao entra aqui;
 - a fonte de verdade de campos e exemplos continua sendo o OpenAPI gerado pela aplicacao.
+
+## 2026-11-17 - Resumo fundamentalista anual por exercício
+
+### Superfícies afetadas
+
+- `GET /analise/companhias/{codigo_cvm}/fundamentalista/periodos/{period_id}`
+- `GET /analise/companhias/{codigo_cvm}/fundamentalista`
+- `GET /analise/companhias/{codigo_cvm}/series`
+- `GET /analise/metricas`
+
+### Comportamento entregue
+
+- Novo endpoint anual aceita `period_id=FYAAAA` e retorna observações do exercício, indisponibilidades tipadas, comparações YoY com o FY anterior, issues, proveniência e `evidence_index`.
+- A camada canônica reutiliza fatos materializados limitados ao FY pedido e ao FY anterior. Quando falta projeção canônica completa, o contrato usa `resolution.mode=runtime_fallback` para todo o payload. `as_of` limita o conhecimento documental e `escopo` seleciona a visão societária.
+- A resposta envia ETag e cabeçalhos de cache/revalidação; `304` é retornado quando `If-None-Match` corresponde ao payload atual.
+- O motor passa a `2026.3` e o relatório fundamentalista a `1.2.0`.
+- O catálogo passa a incluir `lucro_liquido_controladora` (CVM `3.11.01`), `lucro_liquido_nao_controladores` (`3.11.02`), `margem_bruta`, `margem_ebit`, `margem_ebitda`, `margem_liquida_controladora`, `giro_ativo`, `capex_receita` e `margem_caixa_livre`.
+- ROE e ROA anuais e trimestrais usam saldos médios de abertura e encerramento. Sem o saldo de abertura, a razão é declarada indisponível.
+
+### Migração operacional
+
+Materializações feitas por versões anteriores do motor não são lidas como fatos canônicos `2026.3`. Até a regeneração pela campanha/materialização existente, consumidores podem receber o mesmo contrato via `runtime_fallback`.
+
+## 2026-11-17 - CNPJ canônico corrigido para o registro CVM 80012
+
+### Superfície afetada
+
+- `GET /companhias/codigo-cvm/80012`
+- `GET /companhias` quando o registro CVM `80012` estiver na página retornada
+
+### Comportamento entregue
+
+- A resposta da companhia preserva o UUID de provedor existente e retorna o CNPJ válido `05714446000100`.
+- O CSV oficial da CVM continua sendo preservado como origem: o registro CVM mantém o valor publicado `05714446000400`, com arquivo, linha e hash de origem. O CNPJ canônico é reconciliado por uma regra restrita respaldada por registro oficial do CARF/RFB.
+- Novas divergências de dígitos verificadores no cadastro produzem diagnóstico operacional sanitizado e não promovem o valor de origem como CNPJ canônico.
 
 ## 2026-11-16 - Filtro Exato e Resolução Atual de Ticker FCA
 
@@ -2090,3 +2213,22 @@ type AnaliseSeriesObservation = {
 - Consumir `/analise/metricas` para ids, nomes e unidades oficiais
 - Expor `resolution` para inspeção operacional e troubleshooting de dados `as_of`
 - Se houver tela operacional ou admin, consumir `/analise/materializacoes` e `/analise/materializacoes/monitoramento`
+# 21/11/2026 — ISIN no cadastro
+
+- As respostas de companhias e o cadastro na consulta mestre incluem `codigos_isin`, lista de ISINs de ações ativas, atualizada após o CADASTRO.
+- `GET /isin` consulta a referência com filtros `cnpj_companhia` e `codigo_isin` e paginação.
+- `POST /ingestion/sincronizacoes/isin` agenda a importação dos arquivos de emissores e numeração e exige permissão administrativa.
+
+---
+
+# 14/12/2026 — Agendamentos de workers para Atualizações
+
+Nova API autenticada para consultar e administrar verificações recorrentes de mudanças da CVM. O job disponível é `updates`; horários de recorrência usam `America/Sao_Paulo`.
+
+- `GET /workers/schedules/catalog` lista modos, recorrências, fontes e anos mantidos; `POST /workers/schedules/preview` calcula próximas execuções sem salvar.
+- `GET`, `POST`, `PATCH` e `DELETE /workers/schedules` permitem listar, criar, editar e remover agendamentos. `daily`, `weekly` e `interval` (mínimo 15 minutos) são aceitos; filtros `scopes` podem limitar fontes e anos.
+- `POST /workers/schedules/{id}/pause` e `/resume` controlam execuções futuras; pausar cancela execuções recorrentes ainda enfileiradas, preservando as já iniciadas. `/run` agenda uma execução imediata. Operações de alteração exigem administrador ou token de sistema.
+- `GET /workers/schedules/{id}/runs` e `GET /workers/schedules/{id}/runs/{run_id}` expõem histórico, resumo por fonte/ano, decisões e resultados vinculados.
+- `mode=check_only` conserva aprovação manual. `mode=auto_ingest` revalida o artefato e só encaminha mudanças reais de conteúdo com baseline e arquivos obrigatórios presentes. `queued` significa aceitação na fila; o detalhe da execução informa o resultado efetivo.
+- O agendamento diário inicial às 00:30 é editável. O monitor `/updates/scanner/status` agora informa quantidade de agendamentos ativos e a próxima execução prevista; execuções manuais não renovam a saúde recorrente.
+

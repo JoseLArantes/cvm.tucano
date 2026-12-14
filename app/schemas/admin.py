@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -380,6 +380,278 @@ class ListaHistoricoAlteracoes(BaseModel):
     paginacao: Paginacao = Field(description="Metadados de paginacao da listagem.")
 
 
+class IngestionHistoryCoverage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str = Field(description="Estado da captura: completa, parcial ou indisponivel.")
+    complete: bool = Field(description="Indica se a versao pode servir de base para inferir retiradas.")
+    reason: str | None = Field(default=None, description="Motivo da cobertura parcial ou indisponivel.")
+    expected_members: list[str] = Field(default_factory=list, description="Membros esperados para o escopo.")
+    captured_members: list[str] = Field(default_factory=list, description="Membros com conteudo historico persistido.")
+
+
+class IngestionHistoryReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: Literal["package", "member"] = Field(description="Tipo do recurso historico referenciado.")
+    id: str = Field(description="UUID imutavel do manifesto historico.")
+    href: str = Field(description="Caminho relativo para consultar o manifesto pela API de historico.")
+    file_id: str = Field(description="Identificador estavel do arquivo logico de ingestao.")
+    member_name: str | None = Field(default=None, description="Nome do membro, para referencias de versao de dados.")
+    row_kind: str | None = Field(default=None, description="Projecao historica do membro, quando aplicavel.")
+    sha256: str = Field(description="SHA-256 do pacote ou membro capturado.")
+    coverage_status: str = Field(description="Estado de cobertura comprovado no manifesto.")
+    coverage_complete: bool = Field(description="Se esta captura e completa para comparacoes que inferem retiradas.")
+    coverage_reason: str | None = Field(default=None, description="Motivo registrado para cobertura parcial ou indisponivel.")
+
+
+class IngestionHistoryVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: Literal["member"] = Field(default="member", description="Tipo de manifesto historico.")
+    id: str = Field(description="UUID imutavel da versao capturada. Hashes iguais podem pertencer a versoes distintas.")
+    file_id: str = Field(description="Identificador estavel do arquivo logico de ingestao.")
+    tipo_fonte: str = Field(description="Fonte CVM da versao.")
+    ano: int | None = Field(default=None, description="Ano do escopo, quando aplicavel.")
+    dataset: str | None = Field(default=None, description="Dataset logico normalizado associado a versao.")
+    row_kind: str | None = Field(default=None, description="Representacao do member, como um tipo normalizado, `raw_csv` ou `raw_text`.")
+    member_name: str = Field(description="Nome do arquivo membro ou do CSV/TXT versionado.")
+    run_id: str | None = Field(default=None, description="Run que capturou a versao.")
+    execucao_sincronizacao_id: str | None = Field(default=None, description="Execucao administrativa associada.")
+    sha256: str = Field(description="SHA-256 do conteudo remoto capturado.")
+    contrato_version: str = Field(description="Versao do contrato de identidade e normalizacao usada para comparar os registros.")
+    identity_strategy: Literal[
+        "natural_key", "content_hash_multiset", "natural_key_or_content_hash_multiset"
+    ] = Field(
+        description=(
+            "Estrategia de identidade: chave natural, ocorrencias por conteudo, ou estrategia hibrida que usa "
+            "chave natural somente quando o adapter prova sua presenca e recorre a ocorrencias por conteudo nos demais casos."
+        )
+    )
+    captured_at: BrazilianDateTime = Field(description="Instante em que a captura foi publicada no historico.")
+    base_version_id: str | None = Field(default=None, description="Versao anterior usada como base comparavel, se houver.")
+    coverage: IngestionHistoryCoverage = Field(description="Cobertura comprovada da captura.")
+    total_records: int | None = Field(
+        default=None,
+        description="Quantidade de registros armazenados; `raw_csv` tambem conta o cabecalho estrutural.",
+    )
+    change_summary: dict[str, int] = Field(default_factory=dict, description="Contagens de inclusoes, retiradas e alteracoes para a base adjacente.")
+    status: str = Field(default="published", description="Estado da versao no historico.")
+    is_base_snapshot: bool = Field(default=False, description="Indica se esta versao inicia uma cadeia comparavel.")
+
+
+class IngestionHistoryVersionPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[IngestionHistoryVersion] = Field(description="Versoes ordenadas da mais recente para a mais antiga.")
+    next_cursor: str | None = Field(default=None, description="Cursor opaco para a proxima pagina.")
+    total: int | None = Field(default=None, ge=0, description="Total quando disponivel sem varrer o historico.")
+
+
+class IngestionHistoryPackageMember(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    member_name: str = Field(description="Nome relativo do membro inventariado no pacote.")
+    sha256: str | None = Field(default=None, description="SHA-256 do membro, quando os bytes foram capturados.")
+    size_bytes: int | None = Field(default=None, ge=0, description="Tamanho em bytes do membro.")
+    header: list[str] | None = Field(default=None, description="Cabecalho CSV detectado, quando aplicavel.")
+    status: str = Field(description="Resultado de inventario/captura do membro.")
+    coverage_status: str = Field(description="Cobertura historica do membro.")
+    history_version_ids: list[str] = Field(
+        default_factory=list,
+        description="Versoes de todas as projecoes/row_kinds historicos vinculadas a este membro.",
+    )
+
+
+class IngestionHistoryPackageVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: Literal["package"] = Field(default="package", description="Tipo de manifesto historico.")
+    id: str = Field(description="UUID imutavel da publicacao do pacote.")
+    file_id: str = Field(description="Identificador estavel do arquivo logico de ingestao.")
+    tipo_fonte: str = Field(description="Fonte CVM do pacote.")
+    ano: int | None = Field(default=None, description="Ano do escopo, quando aplicavel.")
+    logical_file: str = Field(description="Nome logico do arquivo ou pacote de origem.")
+    run_id: str = Field(description="Run que observou/publicou o pacote.")
+    execucao_sincronizacao_id: str | None = Field(default=None, description="Execucao administrativa associada.")
+    sha256: str = Field(description="SHA-256 dos bytes do pacote ZIP/arquivo recebido.")
+    contract_version: str = Field(description="Versao do contrato de inventario do pacote.")
+    captured_at: BrazilianDateTime = Field(description="Instante da publicacao do manifesto do pacote.")
+    base_version_id: str | None = Field(default=None, description="Manifesto completo comparavel anterior.")
+    coverage: IngestionHistoryCoverage = Field(description="Cobertura comprovada do inventario do pacote.")
+    member_count: int = Field(ge=0, description="Quantidade de membros inventariados.")
+    complete_member_count: int = Field(ge=0, description="Quantidade de membros com cobertura completa.")
+    inventory_included: bool = Field(
+        description="Indica se a resposta inclui `members`; listagens podem devolver apenas contagens."
+    )
+    members: list[IngestionHistoryPackageMember] = Field(
+        default_factory=list, description="Manifestos dos membros, incluindo hashes e versoes row_kind associadas."
+    )
+    change_summary: dict[str, int] | None = Field(
+        default=None, description="Contagens de mudancas estruturais do pacote em relacao a base adjacente, quando houver."
+    )
+    status: str = Field(default="published", description="Estado do manifesto do pacote.")
+
+
+IngestionHistoryResource = Annotated[
+    IngestionHistoryVersion | IngestionHistoryPackageVersion,
+    Field(discriminator="resource_type"),
+]
+
+
+class IngestionHistoryResourcePage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[IngestionHistoryResource] = Field(
+        description="Versoes de membros e manifestos de pacote, ordenados pela data de captura."
+    )
+    next_cursor: str | None = Field(default=None, description="Cursor opaco para a proxima pagina.")
+    total: int | None = Field(default=None, ge=0, description="Total conhecido de recursos para os filtros.")
+
+
+class IngestionHistoryPackagePage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[IngestionHistoryPackageVersion] = Field(description="Manifestos de pacote, do mais recente ao mais antigo.")
+    next_cursor: str | None = Field(default=None, description="Cursor opaco para a proxima pagina.")
+    total: int | None = Field(default=None, ge=0, description="Quantidade de pacotes no escopo filtrado.")
+
+
+class IngestionHistoryPackageChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    change_type: Literal["added", "removed", "updated"] = Field(
+        description="Mudanca estrutural: membro incluido, removido sob inventario completo ou alterado."
+    )
+    member_name: str = Field(description="Nome relativo do membro cuja presenca ou metadado mudou.")
+    previous: IngestionHistoryPackageMember | None = Field(default=None, description="Estado do membro na base.")
+    current: IngestionHistoryPackageMember | None = Field(default=None, description="Estado do membro no alvo.")
+
+
+class IngestionHistoryPackageChangeSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    added: int = Field(default=0, ge=0)
+    removed: int = Field(default=0, ge=0)
+    updated: int = Field(default=0, ge=0)
+    unchanged: int | None = Field(default=None, ge=0)
+
+
+class IngestionHistoryPackageChangePage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: Literal["package"] = Field(default="package", description="Tipo de comparacao estrutural.")
+    version_id: str = Field(description="Manifesto do pacote alvo.")
+    base_version_id: str | None = Field(default=None, description="Manifesto do pacote usado como base.")
+    coverage: IngestionHistoryCoverage = Field(description="Cobertura relevante para interpretar membros removidos.")
+    summary: IngestionHistoryPackageChangeSummary | None = Field(default=None)
+    items: list[IngestionHistoryPackageChange] = Field(description="Mudancas estruturais paginadas por nome de membro.")
+    next_cursor: str | None = Field(default=None, description="Cursor opaco vinculado a alvo, base e filtros.")
+    total: int | None = Field(default=None, ge=0)
+
+
+class IngestionHistoryRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    natural_key: dict[str, Any] = Field(
+        description="Chave canonica do registro ou identidade por conteudo quando nao ha chave estavel declarada."
+    )
+    values: dict[str, Any] = Field(description="Valores normalizados ou campos brutos preservados para a versao.")
+    occurrences: int = Field(default=1, ge=1, description="Quantidade de ocorrencias identicas quando o dataset usa comparacao por ocorrencias.")
+    source_line: int | None = Field(default=None, description="Linha original para proveniencia, sem participar da identidade da comparacao.")
+    source_file: str | None = Field(default=None, description="Nome do arquivo de origem.")
+    source_sha256: str | None = Field(default=None, description="SHA-256 do membro de origem.")
+
+
+class IngestionHistoryRecordPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version_id: str = Field(description="Versao consultada.")
+    history_version_id: str | None = Field(
+        default=None, description="Versao de membro consultada quando `version_id` identifica um pacote."
+    )
+    member_name: str | None = Field(default=None, description="Membro consultado em um pacote ZIP.")
+    coverage: IngestionHistoryCoverage = Field(description="Cobertura da versao consultada.")
+    items: list[IngestionHistoryRecord] = Field(description="Registros normalizados da versao.")
+    next_cursor: str | None = Field(default=None, description="Cursor opaco para a proxima pagina.")
+    total: int | None = Field(default=None, ge=0, description="Total quando materializado para o membro.")
+
+
+class IngestionHistoryFieldChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(description="Caminho do campo normalizado que mudou.")
+    previous: Any = Field(
+        description=(
+            "Valor anterior do campo. `null` indica campo presente sem valor; `{'$missing': true}` indica que o campo "
+            "nao existia na versao anterior."
+        )
+    )
+    current: Any = Field(
+        description=(
+            "Valor atual do campo. `null` indica campo presente sem valor; `{'$missing': true}` indica que o campo "
+            "nao existe na versao atual."
+        )
+    )
+
+
+class IngestionHistoryChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    change_type: Literal["added", "removed", "updated", "variants_changed"] = Field(
+        description="Tipo da mudanca: added, removed, updated ou variants_changed."
+    )
+    natural_key: dict[str, Any] = Field(description="Identidade do registro comparado.")
+    previous: dict[str, Any] | list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Valores anteriores; listas representam multiplas ocorrencias ou variantes da mesma identidade.",
+    )
+    current: dict[str, Any] | list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Valores atuais; listas representam multiplas ocorrencias ou variantes da mesma identidade.",
+    )
+    changed_fields: list[IngestionHistoryFieldChange] = Field(default_factory=list, description="Campos alterados quando o pareamento por chave e inequivoco.")
+    previous_occurrences: int | None = Field(default=None, description="Ocorrencias na base anterior para comparacao generica.")
+    current_occurrences: int | None = Field(default=None, description="Ocorrencias no alvo para comparacao generica.")
+
+
+class IngestionHistoryChangeSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    added: int = Field(default=0, ge=0, description="Registros incluidos na versao alvo.")
+    removed: int = Field(default=0, ge=0, description="Registros retirados com cobertura completa comprovada.")
+    updated: int = Field(default=0, ge=0, description="Registros existentes com valores alterados.")
+    unchanged: int | None = Field(default=None, ge=0, description="Registros inalterados quando a contagem foi materializada.")
+
+
+class IngestionHistoryChangePage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: Literal["member"] = Field(default="member", description="Tipo de comparacao de registros.")
+    version_id: str = Field(description="Versao alvo da comparacao.")
+    history_version_id: str | None = Field(
+        default=None, description="Versao de membro comparada quando `version_id` identifica um pacote."
+    )
+    base_version_id: str | None = Field(default=None, description="Versao usada como base comparativa.")
+    history_base_version_id: str | None = Field(
+        default=None, description="Versao de membro base quando `base_version_id` identifica um pacote."
+    )
+    member_name: str | None = Field(default=None, description="Membro comparado em um pacote ZIP.")
+    coverage: IngestionHistoryCoverage = Field(description="Cobertura relevante para interpretar inclusoes e retiradas.")
+    summary: IngestionHistoryChangeSummary | None = Field(
+        default=None, description="Contagens totais da comparacao quando estiverem materializadas para a base usada."
+    )
+    items: list[IngestionHistoryChange] = Field(description="Mudancas paginadas da base para o alvo.")
+    next_cursor: str | None = Field(default=None, description="Cursor opaco para a proxima pagina.")
+    total: int | None = Field(default=None, ge=0, description="Total de mudancas quando materializado.")
+
+
+IngestionHistoryChangeResource = Annotated[
+    IngestionHistoryChangePage | IngestionHistoryPackageChangePage,
+    Field(discriminator="resource_type"),
+]
+
+
 class DashboardExecucoesResposta(BaseModel):
     total_execucoes: int = Field(description="Total de execucoes registradas.")
     total_sucesso: int = Field(description="Quantidade de execucoes com status sucesso.")
@@ -530,6 +802,10 @@ class IngestionRunMemberResumo(BaseModel):
     links: dict[str, str] | None = Field(
         default=None,
         description="Links relativos para operacoes correlatas deste member dentro da run.",
+    )
+    history_references: list[IngestionHistoryReference] = Field(
+        default_factory=list,
+        description="Versoes normalizadas/raw capturadas para este member, incluindo cobertura comprovada.",
     )
 
 
@@ -941,6 +1217,10 @@ class IngestionRunResumo(BaseModel):
             "Resumo duravel dos identificadores de entrega/documento extraidos dos members com papel de indice documental. "
             "Serve para diagnosticar novas versoes (`VERSAO`), re-submissoes, variacoes de protocolo, quantidade de documentos capturados por member e drift documental entre artefatos anuais repostos pela CVM."
         ),
+    )
+    history_references: list[IngestionHistoryReference] = Field(
+        default_factory=list,
+        description="Manifestos de pacote ou versoes autonomas de membro capturados por esta run, com cobertura comprovada.",
     )
     reconcile_summary: dict[str, Any] | None = Field(
         default=None,
@@ -1420,6 +1700,10 @@ class IngestionMemberTimelineResposta(BaseModel):
     total_alteracoes_campo: int = Field(default=0, description="Total de alteracoes de campos de negocio registradas no dominio a partir deste member.")
     execucoes: list[IngestionMemberExecutionTimelineItem] = Field(default_factory=list, description="Linha do tempo de execucoes deste member, ordenadas por data de inicio decrescente.")
     snapshots: list[IngestionMemberSnapshotItem] = Field(default_factory=list, description="Historico de snapshots e versoes do arquivo observadas nos pacotes baixados.")
+    history_references: list[IngestionHistoryReference] = Field(
+        default_factory=list,
+        description="Versoes historicas de dados deste membro, com links e cobertura comprovada.",
+    )
     updates: list[IngestionMemberUpdateItem] = Field(default_factory=list, description="Historico de deteccao de atualizacoes e drifts CVM para este member.")
     quarentena: IngestionMemberQuarantineSummary = Field(default_factory=IngestionMemberQuarantineSummary, description="Resumo consolidado e itens recentes em quarentena originarios deste member.")
 
@@ -1509,6 +1793,10 @@ class IngestionLogicalMemberSummary(BaseModel):
     next_action: str | None = Field(default=None, description="Proxima acao recomendada para o membro.")
     resolucao_falha: str | None = Field(default=None, description="Resolucao da falha caso haja historico de erro.")
     falha: IngestionFailureDetail | None = Field(default=None, description="Detalhes da falha atual ou historica do membro.")
+    history_references: list[IngestionHistoryReference] = Field(
+        default_factory=list,
+        description="Versoes historicas de dados deste membro, com links e cobertura comprovada.",
+    )
 
 
 class IngestionLogicalMemberListResponse(BaseModel):
@@ -1540,6 +1828,10 @@ class IngestionLogicalFileSummary(BaseModel):
     membros_com_falha: int = Field(default=0, description="Quantidade de membros com falha ativa.")
     ultima_atividade_em: BrazilianDateTime | None = Field(default=None, description="Timestamp da ultima atividade registrada.")
     concluido_em: BrazilianDateTime | None = Field(default=None, description="Timestamp de conclusao da versao em uso ou ultima tentativa.")
+    history_references: list[IngestionHistoryReference] = Field(
+        default_factory=list,
+        description="Manifestos historicos publicados para este arquivo, com links e cobertura comprovada.",
+    )
 
 
 class IngestionLogicalFileDetalhe(IngestionLogicalFileSummary):

@@ -1,0 +1,32 @@
+{{- if .Values.pgbouncer.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tucano-cvm.fullname" . }}-pgbouncer
+  labels:
+    {{- include "tucano-cvm.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pgbouncer
+data:
+  pgbouncer.ini: |
+    [databases]
+    cvm_api = host={{ .Values.pgbouncer.upstream.host }} port={{ .Values.pgbouncer.upstream.port }} dbname={{ .Values.pgbouncer.upstream.database }} pool_size={{ .Values.pgbouncer.apiPoolSize }} max_db_connections={{ .Values.pgbouncer.apiPoolSize }}
+    cvm_workers = host={{ .Values.pgbouncer.upstream.host }} port={{ .Values.pgbouncer.upstream.port }} dbname={{ .Values.pgbouncer.upstream.database }} pool_size={{ .Values.pgbouncer.workerPoolSize }} max_db_connections={{ .Values.pgbouncer.workerPoolSize }}
+
+    [pgbouncer]
+    listen_addr = 0.0.0.0
+    listen_port = {{ .Values.pgbouncer.servicePort }}
+    auth_type = scram-sha-256
+    auth_file = /etc/pgbouncer/auth/userlist.txt
+    pool_mode = transaction
+    max_client_conn = {{ .Values.pgbouncer.maxClientConn }}
+    query_wait_timeout = {{ .Values.pgbouncer.queryWaitTimeoutSeconds }}
+    server_tls_sslmode = verify-full
+    server_tls_ca_file = /etc/pgbouncer/ca/ca.crt
+    server_check_query = SELECT 1
+    server_check_delay = 30
+    server_idle_timeout = 600
+    server_lifetime = 3600
+    admin_users = pgbouncer_monitor
+    stats_users = pgbouncer_monitor
+    pidfile = /tmp/pgbouncer.pid
+{{- end }}

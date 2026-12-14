@@ -5,7 +5,17 @@ from sqlalchemy import engine_from_config, pool
 from alembic import context
 from app.core.config import get_settings
 from app.db.base import Base
-from app.models import companhia, financeiro, fre, identidade, ingestion, ipe, sincronizacao, usuario  # noqa: F401
+from app.models import (  # noqa: F401
+    companhia,
+    financeiro,
+    fre,
+    identidade,
+    ingestion,
+    ipe,
+    sincronizacao,
+    usuario,
+    worker_schedule,
+)
 
 config = context.config
 settings = get_settings()
@@ -31,10 +41,16 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    connect_args: dict[str, str] = {}
+    if settings.database_sslmode:
+        connect_args["sslmode"] = settings.database_sslmode
+        if settings.database_sslrootcert:
+            connect_args["sslrootcert"] = settings.database_sslrootcert
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     with connectable.connect() as connection:

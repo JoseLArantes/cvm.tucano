@@ -1,9 +1,9 @@
 # Default values for tucano-cvm.
 
 image:
-  repository: registry.beakcloud.com/tucano-cvm
+  repository: ghcr.io/joselarantes/cvm.tucano 
   pullPolicy: Always
-  tag: "latest"
+  tag: "dev"
 
 imagePullSecrets:
   - name: registry-cred
@@ -63,10 +63,36 @@ controlWorker:
   resources: {}
   podAnnotations: {}
 
+updatesWorker:
+  enabled: true
+  replicaCount: 1
+  concurrency: 1
+  queueName: updates
+  command:
+    - sh
+    - -c
+    - "celery -A app.worker.celery_app worker --loglevel=info --concurrency=${UPDATES_WORKER_CONCURRENCY:-1} -Ofair -Q ${UPDATES_QUEUE_NAME:-updates}"
+  resources: {}
+  podAnnotations: {}
+
+materializationControlWorker:
+  enabled: true
+  replicaCount: 1
+  concurrency: 1
+  queueName: analise_materializacao_control
+  command:
+    - sh
+    - -c
+    - "celery -A app.worker.celery_app worker --loglevel=info --concurrency=${ANALISE_MATERIALIZACAO_CONTROL_WORKER_CONCURRENCY:-1} -Ofair -Q ${ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME:-analise_materializacao_control}"
+  resources: {}
+  podAnnotations: {}
+
 materializationWorker:
   enabled: true
   replicaCount: 1
   concurrency: 2
+  # 0 derives the global active-chunk window from replicas x concurrency.
+  maxActiveChunks: 0
   command:
     - sh
     - -c
@@ -84,12 +110,41 @@ beat:
   resources: {}
   podAnnotations: {}
 
+postgresTls:
+  enabled: false
+  secretName: "postgres-ca"
+  secretKey: "ca.crt"
+  caPath: "/etc/tucano/postgres-ca/ca.crt"
+
+pgbouncer:
+  enabled: true
+  clientEnabled: true
+  replicaCount: 1
+  image:
+    repository: ghcr.io/cloudnative-pg/pgbouncer
+    tag: "1.26.1"
+    digest: "sha256:2fa259d22b8ffc0218a2421298909fb36bf45ceff7652f36bcf7b63197103fb0"
+  upstream:
+    host: ds.beakcloud.com
+    port: 5432
+    database: cvm
+  authSecretName: "cvm-pgbouncer-auth"
+  authSecretKey: "userlist.txt"
+  apiPoolSize: 4
+  workerPoolSize: 6
+  maxClientConn: 100
+  queryWaitTimeoutSeconds: 10
+  servicePort: 6432
+  resources: {}
+
 env:
+  TZ: "America/Sao_Paulo"
   CVM_BASE_URL: "https://dados.cvm.gov.br/dados"
   DB_POOL_SIZE: "2"
   DB_MAX_OVERFLOW: "1"
   DB_POOL_TIMEOUT_SECONDS: "5"
   DB_POOL_RECYCLE_SECONDS: "1800"
+  DB_USE_PGBOUNCER: "true"
   LOG_LEVEL: "INFO"
   AMBIENTE: "desenvolvimento"
   ENABLE_PROMETHEUS_METRICS: "false"
@@ -108,11 +163,19 @@ env:
   ANALISE_MATERIALIZACAO_CHUNK_SIZE: "25"
   ANALISE_MATERIALIZACAO_MAX_ACTIVE_CAMPAIGNS: "1"
   ANALISE_MATERIALIZACAO_QUEUE_NAME: "analise_materializacao"
+  ANALISE_MATERIALIZACAO_CONTROL_QUEUE_NAME: "analise_materializacao_control"
   INGESTION_MONITOR_SNAPSHOT_CACHE_TTL_SECONDS: "3"
-  ANALISE_MATERIALIZACAO_DEDUP_WINDOW_SECONDS: "0"
+  ANALISE_MATERIALIZACAO_DEDUP_WINDOW_SECONDS: "300"
   INGESTION_STAGE_BATCH_SIZE: "5000"
   INGESTION_PROMOTE_BATCH_SIZE: "5000"
   STORAGE_DIR: "data/storage"
+  INGESTION_HISTORY_STORAGE_BACKEND: "s3"
+  # Enable source groups only after the shared Artifact Store is validated.
+  INGESTION_HISTORY_ENABLED_SOURCES: ""
+  INGESTION_HISTORY_STORAGE_PREFIX: "ingestion-history/"
+  INGESTION_HISTORY_S3_ENDPOINT_URL: ""
+  INGESTION_HISTORY_S3_BUCKET: ""
+  INGESTION_HISTORY_S3_REGION: "auto"
   INGESTION_V2_ENABLED: "true"
   INGESTION_V2_PROMOTE_ENABLED: "true"
   INGESTION_DUCKDB_STAGING_ENABLED: "true"
@@ -121,8 +184,11 @@ env:
   INGESTION_MAX_ACTIVE_MEMBERS_GLOBAL: "2"
   CELERY_WORKER_MAX_TASKS_PER_CHILD: "1"
   CELERY_WORKER_MAX_MEMORY_PER_CHILD_KB: "1500000"
-  ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS_PER_CAMPAIGN: "10"
+  ANALISE_MATERIALIZACAO_MAX_ACTIVE_CHUNKS_PER_CAMPAIGN: "4"
   ANALISE_FUNDAMENTALISTA_SNAPSHOT_ENABLED: "true"
+  ANALISE_MATRIZ_PROJECTION_WRITE_ENABLED: "false"
+  ANALISE_MATRIZ_PROJECTION_READ_ENABLED: "false"
+  ANALISE_MATRIZ_PROJECTION_CVM_CODES: ""
   ANALISE_FUNDAMENTALISTA_PREWARM_ENABLED: "true"
   ANALISE_FUNDAMENTALISTA_CACHE_ENABLED: "true"
   ANALISE_FUNDAMENTALISTA_CACHE_TTL_SECONDS: "21600"
